@@ -64,14 +64,16 @@ namespace ps2_syscalls
             return true;
         case 0x19:
         case 0xFE:
-            CancelAlarm(rdram, ctx, runtime);
+            ReleaseAlarm(rdram, ctx, runtime);
             return true;
         case static_cast<uint32_t>(-0x1E):
         case static_cast<uint32_t>(-0xFD):
             iSetAlarm(rdram, ctx, runtime);
             return true;
-        case static_cast<uint32_t>(-0x1F):
-        case static_cast<uint32_t>(-0xFF):
+        case 0xFD:
+            iReleaseAlarm(rdram, ctx, runtime);
+            return true;
+        case 0xFF:
             iCancelAlarm(rdram, ctx, runtime);
             return true;
         case 0x20:

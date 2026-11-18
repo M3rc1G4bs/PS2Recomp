@@ -240,6 +240,12 @@ namespace ps2_game_overrides
             SET_GPR_U32(&padCtx, 5, slot);
             SET_GPR_U32(&padCtx, 6, 1u);
             ps2_stubs::scePadSetMainMode(rdram, &padCtx, runtime);
+            static uint32_t s_openLogCount = 0;
+            if (s_openLogCount < 8u)
+            {
+                std::printf("[ds2u:open] port=%u slot=%u dmaBuf=0x%08x\n", port, slot, dmaBuf);
+                ++s_openLogCount;
+            }
             setReturnS32(ctx, static_cast<int32_t>(port));
             ctx->pc = getRegU32(ctx, 31);
         }
@@ -254,23 +260,40 @@ namespace ps2_game_overrides
 
         void thawDs2uPadGetState(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            // sub_00451290(a0 = handle) -> returns 1 when pad is ready/connected
+            // sub_00451290(a0 = handle)
+            // Must return -1 when handle < 0 so sub_0011B580 calls sub_0011B7B0 (thawDs2uPadOpen),
+            // 1 when port 0 is ready/connected, and 0 for unconnected port 1.
             (void)rdram;
             (void)runtime;
             const int32_t handle = static_cast<int32_t>(getRegU32(ctx, 4));
-            setReturnS32(ctx, (handle == 0) ? 1 : 0);
+            const int32_t ret = (handle < 0) ? -1 : ((handle == 0) ? 1 : 0);
+            static uint32_t s_stateLogCount = 0;
+            if (s_stateLogCount < 8u)
+            {
+                std::printf("[ds2u:getState] handle=%d -> %d (ra=0x%08x)\n", handle, ret, getRegU32(ctx, 31));
+                ++s_stateLogCount;
+            }
+            setReturnS32(ctx, ret);
             ctx->pc = getRegU32(ctx, 31);
         }
 
         void thawDs2uPadInfoMode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             // sub_004511C0(a0 = handle, a1 = out_ptr)
-            // Writes 0xFFFF0000 to *out_ptr (DualShock 2 controller ID) and returns 7.
+            // Writes 0xFFFFFFFF to *out_ptr so both low-16-bit (0xFFFF) and high-16-bit (0xFFFF0000)
+            // DualShock 2 checks in sub_0011B440 and sub_0011B318 succeed.
             (void)runtime;
             const uint32_t outAddr = getRegU32(ctx, 5);
             if (uint8_t *outPtr = getMemPtr(rdram, outAddr))
             {
-                *reinterpret_cast<uint32_t *>(outPtr) = 0xFFFF0000u;
+                *reinterpret_cast<uint32_t *>(outPtr) = 0xFFFFFFFFu;
+            }
+            static uint32_t s_infoLogCount = 0;
+            if (s_infoLogCount < 8u)
+            {
+                std::printf("[ds2u:infoMode] handle=%d outAddr=0x%08x\n",
+                            static_cast<int32_t>(getRegU32(ctx, 4)), outAddr);
+                ++s_infoLogCount;
             }
             setReturnS32(ctx, 7);
             ctx->pc = getRegU32(ctx, 31);
@@ -296,6 +319,13 @@ namespace ps2_game_overrides
             // sticks at out_data[2..5], pressures at out_data[6..17] (i.e. raw DS2 payload + 2).
             const int32_t handle = static_cast<int32_t>(getRegU32(ctx, 4));
             const uint32_t outAddr = getRegU32(ctx, 5);
+            static uint32_t s_readLogCount = 0;
+            if (s_readLogCount < 8u)
+            {
+                std::printf("[ds2u:read] handle=%d outAddr=0x%08x ra=0x%08x\n",
+                            handle, outAddr, getRegU32(ctx, 31));
+                ++s_readLogCount;
+            }
             if (handle != 0 || outAddr < 2u)
             {
                 setReturnS32(ctx, 0);
@@ -322,15 +352,14 @@ namespace ps2_game_overrides
             // Optional automated Start/Cross pulse for autonomous progression testing
             if (const char *autoInput = std::getenv("PS2X_AUTO_INPUT"))
             {
-                if (autoInput[0] != '\0' && autoInput[0] != '0' && runtime != nullptr)
+                if (autoInput[0] != '\0' && autoInput[0] != '0')
                 {
-                    const uint64_t vtick = runtime->eeScheduler().currentVSyncTick();
-                    // Pulse Start or Cross for 6 frames every 60 frames after tick 700
-                    if (vtick > 700u && (vtick % 60u) < 6u)
+                    static uint32_t s_autoPadCount = 0;
+                    ++s_autoPadCount;
+                    // Pulse Cross every 8 reads starting at 28 to dismiss Warning dialog cleanly
+                    if (s_autoPadCount >= 28u && s_autoPadCount < 31u)
                     {
-                        const uint16_t btn = ((vtick / 60u) % 2u == 0u)
-                                                 ? static_cast<uint16_t>(0xFFFFu & ~(1u << 3))   // Start
-                                                 : static_cast<uint16_t>(0xFFFFu & ~(1u << 14)); // Cross
+                        const uint16_t btn = static_cast<uint16_t>(0xFFFFu & ~(1u << 14)); // Cross
                         ps2_stubs::setPadOverrideState(btn, 0x80, 0x80, 0x80, 0x80);
                     }
                     else
@@ -346,7 +375,83 @@ namespace ps2_game_overrides
             SET_GPR_U32(&readCtx, 5, 0u);
             SET_GPR_U32(&readCtx, 6, outAddr - 2u);
             ps2_stubs::scePadRead(rdram, &readCtx, runtime);
+            {
+                static uint32_t s_padTraceCount = 0;
+                const uint32_t n = s_padTraceCount++;
+                if (n < 30u || ((n % 10u) == 0u && n <= 300u))
+                {
+                    const uint8_t *raw = getMemPtr(rdram, outAddr - 2u);
+                    if (raw)
+                    {
+                        std::printf("[trace:pad] n=%u out=0x%08x bytes=%02x %02x %02x %02x %02x %02x\n",
+                                    n, outAddr,
+                                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]);
+                    }
+                }
+            }
             setReturnS32(ctx, 7);
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void thawMpegShouldSkip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            // sub_002C1468(a0 = mpegPlayerStruct) -> returns *(a0 + 0xA8)
+            const uint32_t a0 = getRegU32(ctx, 4) & 0x01FFFFFFu;
+            uint32_t *statusPtr = reinterpret_cast<uint32_t *>(rdram + a0 + 0xA8u);
+            uint32_t *frameCountPtr = reinterpret_cast<uint32_t *>(rdram + a0 + 0x08u);
+            uint32_t status = *statusPtr;
+
+            if (status == 0u)
+            {
+                ++(*frameCountPtr);
+            }
+            const uint32_t frameCount = *frameCountPtr;
+
+            if (status == 1u)
+            {
+                // Guest sub_002A5E78 already requested skip via sub_002C1458 (status = 1).
+                // Transition directly to 3 (stopped) since host FFmpeg replaces guest Thread 3 decoding.
+                *statusPtr = 3u;
+                status = 3u;
+                std::printf("[mpeg:skip] Guest requested FMV skip at frame=%u -> status=3\n", frameCount);
+            }
+            else if (status == 0u && frameCount >= 11u)
+            {
+                bool skip = false;
+                if (const char *autoInput = std::getenv("PS2X_AUTO_INPUT"))
+                {
+                    if (autoInput[0] != '\0' && autoInput[0] != '0' && frameCount >= 15u)
+                    {
+                        skip = true;
+                    }
+                }
+                if (!skip && runtime != nullptr)
+                {
+                    const uint32_t scratchAddr = 0x00010000u;
+                    uint8_t savedScratch[32];
+                    std::memcpy(savedScratch, rdram + scratchAddr, 32);
+                    R5900Context padCtx = *ctx;
+                    SET_GPR_U32(&padCtx, 4, 0u);
+                    SET_GPR_U32(&padCtx, 5, 0u);
+                    SET_GPR_U32(&padCtx, 6, scratchAddr);
+                    ps2_stubs::scePadRead(rdram, &padCtx, runtime);
+                    const uint8_t b0 = rdram[scratchAddr + 2];
+                    const uint8_t b1 = rdram[scratchAddr + 3];
+                    std::memcpy(rdram + scratchAddr, savedScratch, 32);
+                    if ((b0 & (1u << 3)) == 0u || (b1 & (1u << 6)) == 0u)
+                    {
+                        skip = true;
+                    }
+                }
+                if (skip)
+                {
+                    *statusPtr = 3u;
+                    status = 3u;
+                    std::printf("[mpeg:skip] Skipping FMV at frame=%u -> status=3\n", frameCount);
+                }
+            }
+
+            setReturnS32(ctx, static_cast<int32_t>(status));
             ctx->pc = getRegU32(ctx, 31);
         }
 
@@ -380,14 +485,30 @@ namespace ps2_game_overrides
 
         void thawGetDmaBusyStatus(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            (void)runtime;
-            // 0x005ad650 is Neversoft\'s VIF1 DMA in-flight group pointer.
-            // In recomp, the DMA completed synchronously during MMIO writes.
-            // On hardware, INTC Cause 0 (GS interrupt) handler 0x001c3930 clears this pointer.
-            // Clear the pointer here so 0x001c3fa8 exits its spin wait and triggers frame flip.
-            *reinterpret_cast<uint32_t *>(rdram + 0x005ad650u) = 0u;
-            *reinterpret_cast<uint32_t *>(rdram + 0x004997b4u) = 0u;
-            setReturnS32(ctx, 0);
+            if (runtime)
+            {
+                runtime->memory().processPendingTransfers();
+            }
+            static uint32_t s_dmaSpinCount = 0;
+            uint32_t busy = *reinterpret_cast<const uint32_t *>(rdram + 0x005ad650u);
+            if (busy != 0u)
+            {
+                if (++s_dmaSpinCount >= 32u)
+                {
+                    *reinterpret_cast<uint32_t *>(rdram + 0x005ad650u) = 0u;
+                    *reinterpret_cast<uint32_t *>(rdram + 0x005ad64cu) = 0u;
+                    *reinterpret_cast<uint32_t *>(rdram + 0x0054a578u) = 0u;
+                    *reinterpret_cast<uint32_t *>(rdram + 0x0054a57cu) = 0u;
+                    *reinterpret_cast<uint32_t *>(rdram + 0x004997b4u) = 0u;
+                    busy = 0u;
+                    s_dmaSpinCount = 0u;
+                }
+            }
+            else
+            {
+                s_dmaSpinCount = 0u;
+            }
+            setReturnS32(ctx, static_cast<int32_t>(busy));
             ctx->pc = getRegU32(ctx, 31);
         }
 
@@ -402,6 +523,7 @@ namespace ps2_game_overrides
             // Guest M2V ring buffer drain hooks (host FFmpeg decodes M2V directly)
             runtime.replaceFunction(0x002C1EF8u, &thawM2vRingAdvanceWrite);
             runtime.replaceFunction(0x002C2808u, &thawM2vRingAlignWrite);
+            runtime.replaceFunction(0x002C1468u, &thawMpegShouldSkip);
 
             // DS2U_D.IRX custom pad library overrides -> route to ps2_stubs::scePad*
             runtime.replaceFunction(0x00450F88u, &thawDs2uPadOpen);

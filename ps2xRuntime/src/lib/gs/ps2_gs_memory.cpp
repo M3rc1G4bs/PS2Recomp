@@ -191,15 +191,15 @@ namespace GSMem
         { 401, 409, 433, 441, 465, 473, 497, 505, 403, 411, 435, 443, 467, 475, 499, 507, 405, 413, 437, 445, 469, 477, 501, 509, 407, 415, 439, 447, 471, 479, 503, 511 },
     }};
 
-    // this is going to be massive (an entire page of addess lookups)
-    static C32PageLookupTable  PageTableC32{ };
-    static Z32PageLookupTableT PageTableZ32{ };
-    static C16PageLookupTable  PageTableC16{ };
-    static C16SPageLookupTable PageTableC16S{ };
-    static Z16PageLookupTable  PageTableZ16{ };
-    static Z16SPageLookupTable PageTableZ16S{ };
-    static P8PageLookupTable   PageTableP8{ };
-    static P4PageLookupTable   PageTableP4{ };
+    // Exported for fast inlined access in gs_cpu_backend.cpp.
+    C32PageLookupTable  PageTableC32{ };
+    Z32PageLookupTableT PageTableZ32{ };
+    C16PageLookupTable  PageTableC16{ };
+    C16SPageLookupTable PageTableC16S{ };
+    Z16PageLookupTable  PageTableZ16{ };
+    Z16SPageLookupTable PageTableZ16S{ };
+    P8PageLookupTable   PageTableP8{ };
+    P4PageLookupTable   PageTableP4{ };
 
     void InitLookupTables()
     {

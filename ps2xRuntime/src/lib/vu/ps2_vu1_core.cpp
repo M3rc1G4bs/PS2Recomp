@@ -11,11 +11,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <ps2_log.h>
 
 namespace
 {
+    const uint8_t *g_dbgVuCode = nullptr;
+    uint32_t g_dbgVuCodeSize = 0u;
     constexpr uint8_t laneForComponent(uint32_t component)
     {
         return static_cast<uint8_t>(1u << (3u - component));
@@ -923,6 +926,37 @@ void VU1Interpreter::finishXgkick()
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
         m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
+    static int s_xgLog = 0;
+    if (s_xgLog < 8 && m_xgkick.totalBytes >= 64u)
+    {
+        uint32_t hits = 0u;
+        for (uint32_t off = 16u; off + 16u <= m_xgkick.totalBytes; off += 16u)
+        {
+            uint16_t xw = 0;
+            uint64_t qHi = 0;
+            std::memcpy(&xw, m_xgkick.packet.data() + off, sizeof(xw));
+            std::memcpy(&qHi, m_xgkick.packet.data() + off + 8, sizeof(qHi));
+            if (xw >= 38194u && xw <= 38202u && ((qHi >> 4) & 0xFFFFFFu) > 0x700000u)
+                ++hits;
+        }
+        if (hits >= 5u)
+        {
+            ++s_xgLog;
+            std::cout << "[vu1:9536] pc=0x" << std::hex << m_state.pc
+                      << " top=0x" << m_state.top << " itop=0x" << m_state.itop
+                      << std::dec << " hits=" << hits << " bytes=" << m_xgkick.totalBytes
+                      << " cyc=" << m_cycle << "\n";
+            if (s_xgLog == 1 && g_dbgVuCode)
+            {
+                std::ofstream fc("D:/american_wasteland_recomp/logs/vu1_code.bin", std::ios::binary);
+                fc.write(reinterpret_cast<const char *>(g_dbgVuCode), g_dbgVuCodeSize);
+                std::ofstream fd("D:/american_wasteland_recomp/logs/vu1_data.bin", std::ios::binary);
+                fd.write(reinterpret_cast<const char *>(m_activeVuData), m_activeVuDataSize);
+                std::ofstream fp("D:/american_wasteland_recomp/logs/vu1_pkt.bin", std::ios::binary);
+                fp.write(reinterpret_cast<const char *>(m_xgkick.packet.data()), m_xgkick.totalBytes);
+            }
+        }
+    }
     m_xgkick.active = false;
 }
 
@@ -1626,6 +1660,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
 {
     m_activeVuData = vuData;
     m_activeVuDataSize = dataSize;
+    g_dbgVuCode = vuCode;
+    g_dbgVuCodeSize = codeSize;
     m_activeGs = &gs;
     m_activeMemory = memory;
 
@@ -1831,6 +1867,17 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         m_state.haltAfterDelaySlot = false;
         m_pendingHaltD = false;
         m_pendingHaltT = false;
+    }
+    else if (!m_stopRequested && m_cycle >= budgetEnd)
+    {
+        static int s_budgetLog = 0;
+        if (s_budgetLog < 10)
+        {
+            ++s_budgetLog;
+            std::cout << "[vu1:budget] pc=0x" << std::hex << m_state.pc
+                      << " top=0x" << m_state.top << " itop=0x" << m_state.itop
+                      << std::dec << " maxCyc=" << maxCycles << "\n";
+        }
     }
     m_state.cycles = m_cycle;
     if (useVuRounding && previousRoundingMode != -1)

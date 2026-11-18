@@ -1282,6 +1282,21 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
               { return left.order < right.order; });
     for (const EeIrqHandler &handler : matching)
     {
+        if (!dmac && cause == 0u)
+        {
+            const bool alreadyPending = std::any_of(
+                m_pendingInvocations.begin(),
+                m_pendingInvocations.end(),
+                [&](const GuestInvocation &queued)
+                {
+                    return queued.kind == GuestInvocationKind::Interrupt &&
+                           queued.context.pc == handler.handler;
+                });
+            if (alreadyPending)
+            {
+                continue;
+            }
+        }
         GuestInvocation invocation{};
         invocation.kind = GuestInvocationKind::Interrupt;
         invocation.context.pc = handler.handler;
@@ -1791,7 +1806,10 @@ void EeScheduler::processDueDeadlines()
             const auto now = std::chrono::steady_clock::now();
             for (const ScheduledEvent &item : m_deadlines)
             {
-                if (item.deadlineCycle <= m_eeCycle &&
+                const bool vblankOverdueOnHost =
+                    (item.event.type == EeEventType::VBlankStart || item.event.type == EeEventType::VBlankEnd) &&
+                    item.hostDeadline <= now;
+                if ((item.deadlineCycle <= m_eeCycle || vblankOverdueOnHost) &&
                     (pacingDeadline == std::chrono::steady_clock::time_point{} ||
                      item.hostDeadline < pacingDeadline))
                 {
@@ -1820,8 +1838,13 @@ void EeScheduler::processDueDeadlines()
             const auto pacedNow = std::chrono::steady_clock::now();
             auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
                                               [this, pacedNow](const ScheduledEvent &item)
-                                              { return item.deadlineCycle <= m_eeCycle &&
-                                                       item.hostDeadline <= pacedNow; });
+                                              {
+                                                  const bool vblankOverdueOnHost =
+                                                      (item.event.type == EeEventType::VBlankStart || item.event.type == EeEventType::VBlankEnd) &&
+                                                      item.hostDeadline <= pacedNow;
+                                                  return (item.deadlineCycle <= m_eeCycle && item.hostDeadline <= pacedNow) ||
+                                                         vblankOverdueOnHost;
+                                              });
             due.insert(due.end(),
                        std::make_move_iterator(m_deadlines.begin()),
                        std::make_move_iterator(firstFuture));
@@ -1854,11 +1877,19 @@ void EeScheduler::processDueDeadlines()
         {
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
+                // Streaming can keep the recompiled EE in a tight polling loop while its
+                // instruction-cycle accounting falls behind wall time. Do not replay a
+                // backlog of VBlanks in that case; keep the next host deadline paced from
+                // the current instant while retaining the guest-cycle deadline.
+                const auto hostNow = std::chrono::steady_clock::now();
+                const bool wasHostOnly = scheduled.deadlineCycle > m_eeCycle &&
+                                         scheduled.hostDeadline <= hostNow;
+                const auto hostBase = wasHostOnly ? hostNow : scheduled.hostDeadline;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
-                              scheduled.hostDeadline + kVBlankDuration,
+                              hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              scheduled.hostDeadline + kVBlankPeriod,
+                              hostBase + kVBlankPeriod,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);

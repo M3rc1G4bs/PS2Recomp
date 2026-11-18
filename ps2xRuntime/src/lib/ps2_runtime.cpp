@@ -1510,6 +1510,12 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     }
 
     m_vu0.reset();
+    static int s_vu0Log = 0;
+    if (s_vu0Log < 10)
+    {
+        ++s_vu0Log;
+        std::cout << "[vu0:call] startPC=0x" << std::hex << startPC << " pc=0x" << ctx->pc << std::dec << std::endl;
+    }
     copyVu0ContextToState(ctx, m_vu0.state());
     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                   vu0Data, PS2_VU0_DATA_SIZE,
@@ -1560,6 +1566,12 @@ void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
     for (uint32_t cause : m_memory.consumeCompletedDmacCauses())
     {
         ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
+    }
+    const uint64_t csr = m_memory.gs_regs.csr.load(std::memory_order_relaxed);
+    const uint64_t imrMask = (~(m_memory.gs_regs.imr >> 8)) & 0x1Full;
+    if ((csr & imrMask) != 0ull && m_eeScheduler)
+    {
+        m_eeScheduler->dispatchIrq(false, 0u);
     }
 }
 
@@ -2181,6 +2193,31 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
     try
     {
+        const uint32_t phys = vaddr & 0x1FFFFFFFu;
+        if (phys == 0x10009000u && (value & 0x100u) != 0u && rdram != nullptr)
+        {
+            static int s_d1Log = 0;
+            if (s_d1Log < 10)
+            {
+                const uint32_t tadr = m_memory.readIORegister(0x10009030u) & 0x01FFFFFFu;
+                if (tadr >= 0x00b00000u)
+                {
+                    ++s_d1Log;
+                    std::cout << "[d1:kick] pc=0x" << std::hex << (ctx ? ctx->pc : 0u)
+                              << " tadr=0x" << tadr << std::dec << std::endl;
+                }
+            }
+        }
+        if (phys == 0x10009000u && (value & 0x10Du) == 0x100u && rdram != nullptr)
+        {
+            const uint32_t madr = m_memory.readIORegister(0x10009010u) & 0x01FFFFFFu;
+            const uint32_t qwc = m_memory.readIORegister(0x10009020u) & 0xFFFFu;
+            const uint32_t bytes = qwc * 16u;
+            if (bytes > 0u && madr + bytes <= PS2_RAM_SIZE)
+            {
+                m_gs.consumeLocalToHostBytes(rdram + madr, bytes);
+            }
+        }
         m_memory.write32(vaddr, value);
         drainCompletedDmacHandlers(rdram);
     }
@@ -2196,6 +2233,10 @@ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     try
     {
         m_memory.write64(vaddr, value);
+        if ((vaddr & 0x1FFFFFFFu) == 0x12001010u)
+        {
+            drainCompletedDmacHandlers(rdram);
+        }
     }
     catch (const std::exception &)
     {
@@ -2477,9 +2518,13 @@ void PS2Runtime::run()
             const auto eeSnapshot = m_eeScheduler->snapshot();
             uint32_t s2Val = 0;
             uint32_t w_1ffffa0 = 0;
+            uint32_t w_49ac6c = 0;
+            uint32_t w_498e80 = 0;
             if (uint8_t *r = m_memory.getRDRAM())
             {
                 w_1ffffa0 = *reinterpret_cast<const uint32_t *>(r + 0x1ffffa0u);
+                w_49ac6c = *reinterpret_cast<const uint32_t *>(r + 0x0049ac6cu);
+                w_498e80 = *reinterpret_cast<const uint32_t *>(r + 0x00498e80u);
             }
             if (R5900Context *curCtx = m_eeScheduler->currentContext())
             {
@@ -2493,6 +2538,8 @@ void PS2Runtime::run()
                                            << " gp=0x" << dbgGp
                                            << " s2=0x" << s2Val
                                            << " w_1ffffa0=0x" << w_1ffffa0
+                                           << " w_49ac6c=0x" << w_49ac6c
+                                           << " w_498e80=0x" << w_498e80
                                            << " dispfb1=0x" << gs.dispfb1
                                            << " display1=0x" << gs.display1
                                            << std::dec

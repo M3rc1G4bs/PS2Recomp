@@ -1335,9 +1335,21 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 uint32_t chcr = value;
                 uint32_t mode = (chcr >> 2) & 0x3;
 
-                if (mode == 0 && qwc > 0)
+                if (mode == 0)
                 {
-                    enqueueTransfer(madr, qwc);
+                    if (channelBase == 0x10009000u && (chcr & 0x1u) == 0u)
+                    {
+                        m_ioRegisters[channelBase + 0x00] = chcr & ~0x100u;
+                        m_ioRegisters[channelBase + 0x20] = 0u;
+                    }
+                    else if (qwc > 0)
+                    {
+                        enqueueTransfer(madr, qwc);
+                    }
+                    else
+                    {
+                        m_ioRegisters[channelBase + 0x00] = chcr & ~0x100u;
+                    }
                 }
                 else if (mode == 1)
                 {
@@ -1530,7 +1542,6 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                     m_ioRegisters[channelBase + 0x00] = chcr;
 
-                    if (!chainBuf.empty())
                     {
                         PendingTransfer pt;
                         pt.fromScratchpad = false;
@@ -1550,10 +1561,6 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             m_pendingVif0Transfers.push_back(std::move(pt));
                         }
                     }
-                    // else if (channelBase == 0x10009000u)
-                    // {
-
-                    // }
                 }
                 else if (qwc > 0)
                 {
@@ -1808,6 +1815,28 @@ void PS2Memory::processPendingTransfers()
     {
         if (!p.chainData.empty())
         {
+            static int s_vif1Dbg = 0;
+            if (s_vif1Dbg < 5 && p.chainData.size() >= 1024u)
+            {
+                uint32_t hits = 0u;
+                for (size_t off = 0; off + 8u <= p.chainData.size(); off += 8u)
+                {
+                    uint16_t xw = 0;
+                    std::memcpy(&xw, p.chainData.data() + off, 2);
+                    if (xw >= 38194u && xw <= 38202u)
+                        ++hits;
+                }
+                if (hits >= 5u)
+                {
+                    ++s_vif1Dbg;
+                    std::cout << "[vif1-dma:9536] srcAddr=0x" << std::hex << p.srcAddr
+                              << " tadr=0x" << dma_regs[1].tadr
+                              << " madr=0x" << dma_regs[1].madr
+                              << " scratch=" << std::dec << p.fromScratchpad
+                              << " chainBytes=" << p.chainData.size()
+                              << " hits=" << hits << "\n";
+                }
+            }
             processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
         }
         else if (p.qwc > 0)
@@ -1835,6 +1864,23 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_SCRATCHPAD_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
+                    static int s_sprDbg = 0;
+                    if (s_sprDbg < 3 && chunk >= 1024u)
+                    {
+                        uint32_t hits = 0u;
+                        for (uint32_t off = 0; off + 4u <= chunk; off += 4u)
+                        {
+                            uint32_t w = 0;
+                            std::memcpy(&w, m_scratchpad + srcPhys + off, 4);
+                            if ((w & 0xFFFF0000u) == 0x39000000u && (w & 0xFFFFu) >= 38194u && (w & 0xFFFFu) <= 38202u)
+                                ++hits;
+                        }
+                        if (hits >= 5u)
+                        {
+                            ++s_sprDbg;
+                            std::cout << "[vif1-spr:9536] srcPhys=0x" << std::hex << srcPhys << " chunk=" << std::dec << chunk << " hits=" << hits << "\n";
+                        }
+                    }
                     processVIF1Data(m_scratchpad + srcPhys, chunk);
                     bytesLeft -= chunk;
                     srcPhys += chunk;
@@ -1852,6 +1898,24 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_RAM_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
+                    static int s_vif1QwcDbg = 0;
+                    if (s_vif1QwcDbg < 5 && chunk >= 1024u)
+                    {
+                        uint32_t hits = 0u;
+                        for (uint32_t off = 0; off + 4u <= chunk; off += 4u)
+                        {
+                            uint32_t w = 0;
+                            std::memcpy(&w, m_rdram + srcPhys + off, 4);
+                            if ((w & 0xFFFF0000u) == 0x39000000u && (w & 0xFFFFu) >= 38194u && (w & 0xFFFFu) <= 38202u)
+                                ++hits;
+                        }
+                        if (hits >= 5u)
+                        {
+                            ++s_vif1QwcDbg;
+                            std::cout << "[vif1-qwc:9536] srcPhys=0x" << std::hex << srcPhys
+                                      << " chunk=" << std::dec << chunk << " hits=" << hits << "\n";
+                        }
+                    }
                     processVIF1Data(srcPhys, chunk);
                     bytesLeft -= chunk;
                     srcPhys += chunk;

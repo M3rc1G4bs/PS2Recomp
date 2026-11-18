@@ -8,12 +8,42 @@
 #include "ps2_log.h"
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
+#include <unordered_map>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <emmintrin.h>
+#define PS2_CPU_RELAX() _mm_pause()
+#elif defined(__x86_64__) || defined(__i386__)
+#define PS2_CPU_RELAX() __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define PS2_CPU_RELAX() asm volatile("yield" ::: "memory")
+#else
+#define PS2_CPU_RELAX() std::this_thread::yield()
+#endif
+
+namespace GSMem
+{
+    extern PixelStorageTraits<C32>::PageLookupTableT PageTableC32;
+    extern PixelStorageTraits<Z32>::PageLookupTableT PageTableZ32;
+    extern PixelStorageTraits<C16>::PageLookupTableT PageTableC16;
+    extern PixelStorageTraits<C16S>::PageLookupTableT PageTableC16S;
+    extern PixelStorageTraits<Z16>::PageLookupTableT PageTableZ16;
+    extern PixelStorageTraits<Z16S>::PageLookupTableT PageTableZ16S;
+    extern PixelStorageTraits<P8>::PageLookupTableT PageTableP8;
+    extern PixelStorageTraits<P4>::PageLookupTableT PageTableP4;
+}
 
 using namespace GSInternal;
 
@@ -238,20 +268,13 @@ namespace
         const bool textureHasAlpha = tex.tcc != 0u;
         TextureCombineResult out{tr, tg, tb, textureHasAlpha ? ta : va};
 
-        // If vertex color was not set (all zeroes in packed vertex stream),
-        // fallback to GS neutral modulation color (0x80 = 1.0f).
-        const uint8_t nvr = (vr == 0u && vg == 0u && vb == 0u) ? 0x80u : vr;
-        const uint8_t nvg = (vr == 0u && vg == 0u && vb == 0u) ? 0x80u : vg;
-        const uint8_t nvb = (vr == 0u && vg == 0u && vb == 0u) ? 0x80u : vb;
-        const uint8_t nva = (va == 0u && textureHasAlpha) ? 0x80u : va;
-
         switch (tex.tfx)
         {
         case 0: // MODULATE
-            out.r = clampU8((tr * nvr) >> 7);
-            out.g = clampU8((tg * nvg) >> 7);
-            out.b = clampU8((tb * nvb) >> 7);
-            out.a = textureHasAlpha ? clampU8((ta * nva) >> 7) : nva;
+            out.r = clampU8((tr * vr) >> 7);
+            out.g = clampU8((tg * vg) >> 7);
+            out.b = clampU8((tb * vb) >> 7);
+            out.a = textureHasAlpha ? clampU8((ta * va) >> 7) : va;
             break;
         case 1: // DECAL
             out.r = tr;
@@ -304,6 +327,1199 @@ namespace
         const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
         const float bottom = static_cast<float>(c01) + (static_cast<float>(c11) - static_cast<float>(c01)) * fx;
         return clampU8(static_cast<int>(std::lround(top + (bottom - top) * fy)));
+    }
+
+    inline uint32_t bilinearLerp8888(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, uint32_t ifx, uint32_t ify)
+    {
+        const uint32_t invX = 256u - ifx;
+        const uint32_t invY = 256u - ify;
+        const uint32_t rb0 = (((c00 & 0x00FF00FFu) * invX + (c10 & 0x00FF00FFu) * ifx + 0x00800080u) >> 8u) & 0x00FF00FFu;
+        const uint32_t rb1 = (((c01 & 0x00FF00FFu) * invX + (c11 & 0x00FF00FFu) * ifx + 0x00800080u) >> 8u) & 0x00FF00FFu;
+        const uint32_t rb = ((rb0 * invY + rb1 * ify + 0x00800080u) >> 8u) & 0x00FF00FFu;
+
+        const uint32_t ga0 = ((((c00 >> 8u) & 0x00FF00FFu) * invX + ((c10 >> 8u) & 0x00FF00FFu) * ifx + 0x00800080u) >> 8u) & 0x00FF00FFu;
+        const uint32_t ga1 = ((((c01 >> 8u) & 0x00FF00FFu) * invX + ((c11 >> 8u) & 0x00FF00FFu) * ifx + 0x00800080u) >> 8u) & 0x00FF00FFu;
+        const uint32_t ga = ((ga0 * invY + ga1 * ify + 0x00800080u) >> 8u) & 0x00FF00FFu;
+        return rb | (ga << 8u);
+    }
+
+    inline uint32_t readVramFast(uint32_t psm, const uint8_t *vram, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y)
+    {
+        switch (psm & 0x3Fu)
+        {
+        case GS_PSM_CT32:
+            return GSMem::PixelStorageTraits<GSMem::C32>::Read(GSMem::PageTableC32, vram, bp, bw, x, y);
+        case GS_PSM_Z32:
+            return GSMem::PixelStorageTraits<GSMem::Z32>::Read(GSMem::PageTableZ32, vram, bp, bw, x, y);
+        case GS_PSM_CT24:
+            return GSMem::PixelStorageTraits<GSMem::C24>::Read(GSMem::PageTableC32, vram, bp, bw, x, y);
+        case GS_PSM_Z24:
+            return GSMem::PixelStorageTraits<GSMem::Z24>::Read(GSMem::PageTableZ32, vram, bp, bw, x, y);
+        case GS_PSM_CT16:
+            return GSMem::PixelStorageTraits<GSMem::C16>::Read(GSMem::PageTableC16, vram, bp, bw, x, y);
+        case GS_PSM_CT16S:
+            return GSMem::PixelStorageTraits<GSMem::C16S>::Read(GSMem::PageTableC16S, vram, bp, bw, x, y);
+        case GS_PSM_Z16:
+            return GSMem::PixelStorageTraits<GSMem::Z16>::Read(GSMem::PageTableZ16, vram, bp, bw, x, y);
+        case GS_PSM_Z16S:
+            return GSMem::PixelStorageTraits<GSMem::Z16S>::Read(GSMem::PageTableZ16S, vram, bp, bw, x, y);
+        case GS_PSM_T8:
+            return GSMem::PixelStorageTraits<GSMem::P8>::Read(GSMem::PageTableP8, vram, bp, bw, x, y);
+        case GS_PSM_T8H:
+            return GSMem::PixelStorageTraits<GSMem::P8H>::Read(GSMem::PageTableC32, vram, bp, bw, x, y);
+        case GS_PSM_T4:
+            return GSMem::PixelStorageTraits<GSMem::P4>::Read(GSMem::PageTableP4, vram, bp, bw, x, y);
+        case GS_PSM_T4HL:
+            return GSMem::PixelStorageTraits<GSMem::P4HL>::Read(GSMem::PageTableC32, vram, bp, bw, x, y);
+        case GS_PSM_T4HH:
+            return GSMem::PixelStorageTraits<GSMem::P4HH>::Read(GSMem::PageTableC32, vram, bp, bw, x, y);
+        default:
+            return 0u;
+        }
+    }
+
+    inline void writeVramFast(uint32_t psm, uint8_t *vram, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+    {
+        switch (psm & 0x3Fu)
+        {
+        case GS_PSM_CT32:
+            GSMem::PixelStorageTraits<GSMem::C32>::Write(GSMem::PageTableC32, vram, bp, bw, x, y, value);
+            break;
+        case GS_PSM_Z32:
+            GSMem::PixelStorageTraits<GSMem::Z32>::Write(GSMem::PageTableZ32, vram, bp, bw, x, y, value);
+            break;
+        case GS_PSM_CT24:
+            GSMem::PixelStorageTraits<GSMem::C24>::Write(GSMem::PageTableC32, vram, bp, bw, x, y, value);
+            break;
+        case GS_PSM_Z24:
+            GSMem::PixelStorageTraits<GSMem::Z24>::Write(GSMem::PageTableZ32, vram, bp, bw, x, y, value);
+            break;
+        case GS_PSM_CT16:
+            GSMem::PixelStorageTraits<GSMem::C16>::Write(GSMem::PageTableC16, vram, bp, bw, x, y, static_cast<uint16_t>(value));
+            break;
+        case GS_PSM_CT16S:
+            GSMem::PixelStorageTraits<GSMem::C16S>::Write(GSMem::PageTableC16S, vram, bp, bw, x, y, static_cast<uint16_t>(value));
+            break;
+        case GS_PSM_Z16:
+            GSMem::PixelStorageTraits<GSMem::Z16>::Write(GSMem::PageTableZ16, vram, bp, bw, x, y, static_cast<uint16_t>(value));
+            break;
+        case GS_PSM_Z16S:
+            GSMem::PixelStorageTraits<GSMem::Z16S>::Write(GSMem::PageTableZ16S, vram, bp, bw, x, y, static_cast<uint16_t>(value));
+            break;
+        case GS_PSM_T8:
+            GSMem::PixelStorageTraits<GSMem::P8>::Write(GSMem::PageTableP8, vram, bp, bw, x, y, static_cast<uint8_t>(value));
+            break;
+        case GS_PSM_T8H:
+            GSMem::PixelStorageTraits<GSMem::P8H>::Write(GSMem::PageTableC32, vram, bp, bw, x, y, static_cast<uint8_t>(value));
+            break;
+        case GS_PSM_T4:
+            GSMem::PixelStorageTraits<GSMem::P4>::Write(GSMem::PageTableP4, vram, bp, bw, x, y, static_cast<uint8_t>(value));
+            break;
+        case GS_PSM_T4HL:
+            GSMem::PixelStorageTraits<GSMem::P4HL>::Write(GSMem::PageTableC32, vram, bp, bw, x, y, static_cast<uint8_t>(value));
+            break;
+        case GS_PSM_T4HH:
+            GSMem::PixelStorageTraits<GSMem::P4HH>::Write(GSMem::PageTableC32, vram, bp, bw, x, y, static_cast<uint8_t>(value));
+            break;
+        default:
+            break;
+        }
+    }
+
+    inline uint32_t resolveFbByteAddr(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y)
+    {
+        switch (psm)
+        {
+        case GS_PSM_CT32:
+        case GS_PSM_CT24:
+            return (GSMem::PixelStorageTraits<GSMem::C32>::Address(GSMem::PageTableC32, bp, bw, x, y) * 4u) & (GSMem::MEMORY_SIZE - 4u);
+        case GS_PSM_CT16:
+            return (GSMem::PixelStorageTraits<GSMem::C16>::Address(GSMem::PageTableC16, bp, bw, x, y) * 2u) & (GSMem::MEMORY_SIZE - 2u);
+        case GS_PSM_CT16S:
+            return (GSMem::PixelStorageTraits<GSMem::C16S>::Address(GSMem::PageTableC16S, bp, bw, x, y) * 2u) & (GSMem::MEMORY_SIZE - 2u);
+        default:
+            return 0xFFFFFFFFu;
+        }
+    }
+
+    struct FastFbContext
+    {
+        uint8_t *vram = nullptr;
+        uint32_t fbp = 0;
+        uint32_t fbw = 1;
+        uint32_t fpsm = 0;
+        uint32_t zbp = 0;
+        uint32_t zpsm = 0;
+        uint64_t testReg = 0;
+        uint32_t ztestMethod = 0;
+        bool ateEnabled = false;
+        bool dateEnabled = false;
+        bool fge = false;
+        uint8_t fogR = 0, fogG = 0, fogB = 0;
+        bool abe = false;
+        bool pabe = false;
+        uint8_t alphaAsel = 0, alphaBsel = 0, alphaCsel = 0, alphaDsel = 0, alphaFix = 0;
+        uint32_t fbmsk = 0;
+        bool fbaSet = false;
+        bool zwriteAllowed = false;
+        bool is16BitFb = false;
+        bool is24BitFb = false;
+        bool is32BitFb = false;
+
+        inline bool checkEarlyZ(int x, int y, uint32_t z) const
+        {
+            if (ztestMethod == 1u)
+                return true;
+            if (ztestMethod == 0u)
+                return false;
+            const uint32_t storedZ = readVramFast(zpsm, vram, zbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+            return (ztestMethod == 2u) ? (z >= storedZ) : (z > storedZ);
+        }
+
+        inline void writePixelAfterZ(int x, int y, uint32_t z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog) const
+        {
+            if (fge)
+            {
+                const uint32_t inverseFog = 255u - fog;
+                r = static_cast<uint8_t>(((static_cast<uint32_t>(fog) * r) >> 8) + ((inverseFog * fogR) >> 8));
+                g = static_cast<uint8_t>(((static_cast<uint32_t>(fog) * g) >> 8) + ((inverseFog * fogG) >> 8));
+                b = static_cast<uint8_t>(((static_cast<uint32_t>(fog) * b) >> 8) + ((inverseFog * fogB) >> 8));
+            }
+
+            const PixelWriteMask writeMask = ateEnabled
+                                                 ? classifyAlphaTest(testReg, a, static_cast<uint8_t>(fpsm))
+                                                 : PixelWriteMask{true, true, true};
+            if (!writeMask.writesAnything())
+                return;
+
+            const bool preserveDestinationAlpha = writeMask.writeRgb && !writeMask.writeAlpha && is32BitFb;
+            const bool frmw = dateEnabled || (writeMask.writesFramebuffer() && (fbmsk != 0u || abe || preserveDestinationAlpha));
+
+            const uint32_t fbByteAddr = resolveFbByteAddr(fpsm, fbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+            uint32_t rawFb = 0u;
+            uint32_t fbrgba = 0u;
+            if (frmw)
+            {
+                if (fbByteAddr != 0xFFFFFFFFu)
+                {
+                    if (is16BitFb)
+                    {
+                        uint16_t raw16 = 0u;
+                        std::memcpy(&raw16, vram + fbByteAddr, sizeof(raw16));
+                        rawFb = raw16;
+                    }
+                    else
+                    {
+                        std::memcpy(&rawFb, vram + fbByteAddr, sizeof(rawFb));
+                        if (is24BitFb)
+                            rawFb &= 0x00FFFFFFu;
+                    }
+                }
+                else
+                {
+                    rawFb = readVramFast(fpsm, vram, fbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+                }
+                fbrgba = rawFb;
+                if (is16BitFb)
+                    fbrgba = Rgba5551ToRgba8888(fbrgba);
+                else if (is24BitFb)
+                    fbrgba |= 0x80000000u;
+            }
+
+            if (dateEnabled && !passesDestinationAlphaTest(testReg, static_cast<uint8_t>(fpsm), rawFb))
+                return;
+
+            if (writeMask.writesFramebuffer())
+            {
+                if (abe && !(pabe && (a & 0x80u) == 0u))
+                {
+                    const uint8_t dr = static_cast<uint8_t>(fbrgba & 0xFFu);
+                    const uint8_t dg = static_cast<uint8_t>((fbrgba >> 8) & 0xFFu);
+                    const uint8_t db = static_cast<uint8_t>((fbrgba >> 16) & 0xFFu);
+                    const uint8_t da = static_cast<uint8_t>((fbrgba >> 24) & 0xFFu);
+                    const int cAlpha = (alphaCsel == 0u) ? a : ((alphaCsel == 1u) ? da : alphaFix);
+
+                    auto pick = [](uint8_t sel, int cs, int cd) -> int
+                    {
+                        return (sel == 0u) ? cs : ((sel == 1u) ? cd : 0);
+                    };
+                    r = clampU8(((pick(alphaAsel, r, dr) - pick(alphaBsel, r, dr)) * cAlpha >> 7) + pick(alphaDsel, r, dr));
+                    g = clampU8(((pick(alphaAsel, g, dg) - pick(alphaBsel, g, dg)) * cAlpha >> 7) + pick(alphaDsel, g, dg));
+                    b = clampU8(((pick(alphaAsel, b, db) - pick(alphaBsel, b, db)) * cAlpha >> 7) + pick(alphaDsel, b, db));
+                }
+
+                if (writeMask.writeAlpha && fbaSet)
+                    a = static_cast<uint8_t>(a | 0x80u);
+
+                uint32_t pixel = pack32(r, g, b, a);
+                if (fbmsk != 0u)
+                    pixel = (pixel & ~fbmsk) | (fbrgba & fbmsk);
+                if (preserveDestinationAlpha)
+                    pixel = (pixel & 0x00FFFFFFu) | (fbrgba & 0xFF000000u);
+                if (is16BitFb)
+                    pixel = Rgba8888ToRgba5551(pixel);
+
+                if (fbByteAddr != 0xFFFFFFFFu)
+                {
+                    if (is16BitFb)
+                    {
+                        const uint16_t p16 = static_cast<uint16_t>(pixel);
+                        std::memcpy(vram + fbByteAddr, &p16, sizeof(p16));
+                    }
+                    else if (is24BitFb)
+                    {
+                        uint32_t cur = 0u;
+                        std::memcpy(&cur, vram + fbByteAddr, sizeof(cur));
+                        cur = (cur & 0xFF000000u) | (pixel & 0x00FFFFFFu);
+                        std::memcpy(vram + fbByteAddr, &cur, sizeof(cur));
+                    }
+                    else
+                    {
+                        std::memcpy(vram + fbByteAddr, &pixel, sizeof(pixel));
+                    }
+                }
+                else
+                {
+                    writeVramFast(fpsm, vram, fbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y), pixel);
+                }
+            }
+
+            if (writeMask.writeDepth && zwriteAllowed)
+                writeVramFast(zpsm, vram, zbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y), z);
+        }
+    };
+
+    struct FastTexContext
+    {
+        const uint8_t *vram = nullptr;
+        const std::array<uint16_t, 512> *rawClut = nullptr;
+        uint32_t tbp0 = 0;
+        uint32_t tbw = 1;
+        uint8_t psm = 0;
+        uint8_t cpsm = 0;
+        uint8_t csm = 0;
+        uint8_t csa = 0;
+        int texW = 1;
+        int texH = 1;
+        uint8_t wrapU = 0;
+        uint8_t wrapV = 0;
+        uint16_t minU = 0;
+        uint16_t maxU = 0;
+        uint16_t minV = 0;
+        uint16_t maxV = 0;
+        GSTexaReg texa{};
+        bool isIndexed = false;
+        bool is16Bit = false;
+        bool clutPredecoded = false;
+        const uint32_t *predecodedClut = nullptr;
+        const uint32_t *linearPixels = nullptr;
+        std::shared_ptr<const std::vector<uint32_t>> linearOwner;
+
+        inline uint32_t lookupClutFast(uint8_t index) const
+        {
+            const bool sixteenBit = cpsm == GS_PSM_CT16 || cpsm == GS_PSM_CT16S;
+            const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
+            const uint32_t clutBase = (static_cast<uint32_t>(csa) & csaMask) << 4u;
+            const uint32_t sourceIndex = isFourBitIndexedPsm(psm)
+                                             ? (static_cast<uint32_t>(index) & 0x0Fu)
+                                             : static_cast<uint32_t>(index);
+            uint32_t clutIndex = (clutBase + sourceIndex) & (sixteenBit ? 0x1FFu : 0x0FFu);
+            if (!sixteenBit && csm == 0u && isEightBitIndexedPsm(psm))
+            {
+                const uint32_t block = std::min((sourceIndex & 0xF0u) + clutBase, 240u);
+                clutIndex = block + (sourceIndex & 0x0Fu);
+            }
+            const auto &c = *rawClut;
+            switch (cpsm)
+            {
+            case GS_PSM_CT32:
+                return applyTexa(texa, cpsm, static_cast<uint32_t>(c[clutIndex]) | (static_cast<uint32_t>(c[clutIndex + 256u]) << 16u));
+            case GS_PSM_CT24:
+                return applyTexa(texa, cpsm, (static_cast<uint32_t>(c[clutIndex]) | (static_cast<uint32_t>(c[clutIndex + 256u]) << 16u)) & 0x00FFFFFFu);
+            case GS_PSM_CT16:
+            case GS_PSM_CT16S:
+                return applyTexa(texa, cpsm, Rgba5551ToRgba8888(c[clutIndex]));
+            default:
+                return 0xFFFF00FFu;
+            }
+        }
+
+        inline uint32_t sampleWrapped(int su, int sv) const
+        {
+            if (linearPixels)
+            {
+                const int cx = std::clamp(su, 0, texW - 1);
+                const int cy = std::clamp(sv, 0, texH - 1);
+                return linearPixels[static_cast<size_t>(cy) * static_cast<size_t>(texW) + static_cast<size_t>(cx)];
+            }
+            const uint32_t out = readVramFast(psm, vram, tbp0, tbw, static_cast<uint32_t>(su), static_cast<uint32_t>(sv));
+            if (isIndexed)
+                return (clutPredecoded && predecodedClut) ? predecodedClut[static_cast<uint8_t>(out)] : lookupClutFast(static_cast<uint8_t>(out));
+            if (is16Bit)
+                return applyTexa(texa, psm, Rgba5551ToRgba8888(static_cast<uint16_t>(out)));
+            return applyTexa(texa, psm, out);
+        }
+
+        inline uint32_t samplePoint(int u, int v) const
+        {
+            const int su = wrapTextureCoordinate(u, texW, wrapU, minU, maxU);
+            const int sv = wrapTextureCoordinate(v, texH, wrapV, minV, maxV);
+            return sampleWrapped(su, sv);
+        }
+
+        inline uint32_t sampleBilinear(float texUf, float texVf) const
+        {
+            const float sampleU = texUf - 0.5f;
+            const float sampleV = texVf - 0.5f;
+            const int u0 = static_cast<int>(std::floor(sampleU));
+            const int v0 = static_cast<int>(std::floor(sampleV));
+            const uint32_t ifx = static_cast<uint32_t>((sampleU - static_cast<float>(u0)) * 256.0f + 0.5f);
+            const uint32_t ify = static_cast<uint32_t>((sampleV - static_cast<float>(v0)) * 256.0f + 0.5f);
+
+            const int wu0 = wrapTextureCoordinate(u0, texW, wrapU, minU, maxU);
+            const int wu1 = wrapTextureCoordinate(u0 + 1, texW, wrapU, minU, maxU);
+            const int wv0 = wrapTextureCoordinate(v0, texH, wrapV, minV, maxV);
+            const int wv1 = wrapTextureCoordinate(v0 + 1, texH, wrapV, minV, maxV);
+
+            if (linearPixels)
+            {
+                const int cx0 = std::clamp(wu0, 0, texW - 1);
+                const int cx1 = std::clamp(wu1, 0, texW - 1);
+                const int cy0 = std::clamp(wv0, 0, texH - 1);
+                const int cy1 = std::clamp(wv1, 0, texH - 1);
+                const size_t stride = static_cast<size_t>(texW);
+                const uint32_t *row0 = linearPixels + static_cast<size_t>(cy0) * stride;
+                const uint32_t *row1 = linearPixels + static_cast<size_t>(cy1) * stride;
+                return bilinearLerp8888(row0[cx0], row0[cx1], row1[cx0], row1[cx1], ifx, ify);
+            }
+            const uint32_t c00 = sampleWrapped(wu0, wv0);
+            const uint32_t c10 = sampleWrapped(wu1, wv0);
+            const uint32_t c01 = sampleWrapped(wu0, wv1);
+            const uint32_t c11 = sampleWrapped(wu1, wv1);
+            return bilinearLerp8888(c00, c10, c01, c11, ifx, ify);
+        }
+    };
+
+    class SpriteWorkerPool
+    {
+    public:
+        SpriteWorkerPool()
+        {
+            const uint32_t hw = std::thread::hardware_concurrency();
+            const uint32_t count = (hw > 2u) ? std::min<uint32_t>(7u, hw - 1u) : 0u;
+            m_workerCount = static_cast<int>(count);
+            for (uint32_t i = 0u; i < count; ++i)
+            {
+                const int sliceId = static_cast<int>(i) + 1;
+                m_threads.emplace_back([this, sliceId]()
+                {
+                    uint64_t seenGen = 0u;
+                    for (;;)
+                    {
+                        uint64_t curGen = m_gen.load(std::memory_order_acquire);
+                        if (curGen == seenGen && !m_stop.load(std::memory_order_acquire))
+                        {
+                            for (int spin = 0; spin < 24576; ++spin)
+                            {
+                                PS2_CPU_RELAX();
+                                curGen = m_gen.load(std::memory_order_acquire);
+                                if (curGen != seenGen || m_stop.load(std::memory_order_acquire))
+                                    break;
+                            }
+                            if (curGen == seenGen && !m_stop.load(std::memory_order_acquire))
+                            {
+                                std::unique_lock<std::mutex> lock(m_mutex);
+                                m_workersSleeping.fetch_add(1, std::memory_order_seq_cst);
+                                m_cvWork.wait(lock, [&]() { return m_stop.load(std::memory_order_seq_cst) || m_gen.load(std::memory_order_seq_cst) != seenGen; });
+                                m_workersSleeping.fetch_sub(1, std::memory_order_seq_cst);
+                                curGen = m_gen.load(std::memory_order_acquire);
+                            }
+                        }
+                        if (m_stop.load(std::memory_order_acquire))
+                            return;
+                        seenGen = curGen;
+                        const bool modeBand = m_modeBand;
+                        const int yBegin = m_yBegin;
+                        const int yEnd = m_yEnd;
+                        const int workers = m_activeWorkers;
+                        const auto fn = m_fn;
+                        const auto bandFn = m_bandFn;
+                        const void *ctx = m_ctx;
+
+                        if (modeBand)
+                        {
+                            for (int b = sliceId; b < yBegin; b += workers)
+                                bandFn(ctx, b);
+                        }
+                        else if (sliceId < workers)
+                        {
+                            const int total = yEnd - yBegin + 1;
+                            const int sy0 = yBegin + (sliceId * total) / workers;
+                            const int sy1 = yBegin + ((sliceId + 1) * total) / workers - 1;
+                            if (sy0 <= sy1)
+                                fn(ctx, sy0, sy1);
+                        }
+
+                        if (m_remaining.fetch_sub(1, std::memory_order_seq_cst) == 1)
+                        {
+                            if (m_waiterAsleep.load(std::memory_order_seq_cst))
+                            {
+                                std::lock_guard<std::mutex> doneLock(m_doneMutex);
+                                m_cvDone.notify_one();
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        ~SpriteWorkerPool()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stop.store(true, std::memory_order_seq_cst);
+                m_cvWork.notify_all();
+            }
+            for (auto &t : m_threads)
+            {
+                if (t.joinable())
+                    t.join();
+            }
+        }
+
+        void run(int yBegin, int yEnd, void (*fn)(const void *, int, int), const void *ctx)
+        {
+            const int total = yEnd - yBegin + 1;
+            const int workers = std::min(m_workerCount + 1, std::max(1, total / 16));
+            if (m_threads.empty() || workers <= 1)
+            {
+                fn(ctx, yBegin, yEnd);
+                return;
+            }
+            m_modeBand = false;
+            m_yBegin = yBegin;
+            m_yEnd = yEnd;
+            m_activeWorkers = workers;
+            m_fn = fn;
+            m_ctx = ctx;
+            m_remaining.store(m_workerCount, std::memory_order_release);
+            m_gen.fetch_add(1u, std::memory_order_seq_cst);
+            if (m_workersSleeping.load(std::memory_order_seq_cst) > 0)
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_cvWork.notify_all();
+            }
+
+            const int sy0 = yBegin;
+            const int sy1 = yBegin + total / workers - 1;
+            if (sy0 <= sy1)
+                fn(ctx, sy0, sy1);
+
+            waitDone();
+        }
+
+        void runBands(int bandCount, void (*bandFn)(const void *, int), const void *ctx)
+        {
+            if (m_threads.empty() || bandCount <= 1)
+            {
+                for (int b = 0; b < bandCount; ++b)
+                    bandFn(ctx, b);
+                return;
+            }
+            const int workers = m_workerCount + 1;
+            m_modeBand = true;
+            m_yBegin = bandCount;
+            m_yEnd = 0;
+            m_activeWorkers = workers;
+            m_bandFn = bandFn;
+            m_ctx = ctx;
+            m_remaining.store(m_workerCount, std::memory_order_release);
+            m_gen.fetch_add(1u, std::memory_order_seq_cst);
+            if (m_workersSleeping.load(std::memory_order_seq_cst) > 0)
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_cvWork.notify_all();
+            }
+
+            for (int b = 0; b < bandCount; b += workers)
+                bandFn(ctx, b);
+
+            waitDone();
+        }
+
+    private:
+        void waitDone()
+        {
+            if (m_remaining.load(std::memory_order_acquire) != 0)
+            {
+                for (int spin = 0; spin < 49152; ++spin)
+                {
+                    PS2_CPU_RELAX();
+                    if (m_remaining.load(std::memory_order_acquire) == 0)
+                        return;
+                }
+                std::unique_lock<std::mutex> doneLock(m_doneMutex);
+                m_waiterAsleep.store(true, std::memory_order_seq_cst);
+                m_cvDone.wait(doneLock, [&]() { return m_remaining.load(std::memory_order_seq_cst) == 0; });
+                m_waiterAsleep.store(false, std::memory_order_seq_cst);
+            }
+        }
+
+        std::vector<std::thread> m_threads;
+        std::mutex m_mutex;
+        std::mutex m_doneMutex;
+        std::condition_variable m_cvWork;
+        std::condition_variable m_cvDone;
+        std::atomic<uint64_t> m_gen{0u};
+        std::atomic<bool> m_stop{false};
+        std::atomic<int> m_workersSleeping{0};
+        std::atomic<bool> m_waiterAsleep{false};
+        bool m_modeBand = false;
+        int m_workerCount = 0;
+        int m_activeWorkers = 1;
+        int m_yBegin = 0;
+        int m_yEnd = 0;
+        void (*m_fn)(const void *, int, int) = nullptr;
+        void (*m_bandFn)(const void *, int) = nullptr;
+        const void *m_ctx = nullptr;
+        std::atomic<int> m_remaining{0};
+    };
+
+    SpriteWorkerPool &spriteWorkerPool()
+    {
+        static SpriteWorkerPool pool;
+        return pool;
+    }
+
+    inline void getPageExtentForPsm(uint32_t psm, uint32_t &pageW, uint32_t &pageH)
+    {
+        switch (psm)
+        {
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            pageW = 64u;
+            pageH = 64u;
+            break;
+        case GS_PSM_T8:
+            pageW = 128u;
+            pageH = 64u;
+            break;
+        case GS_PSM_T4:
+            pageW = 128u;
+            pageH = 128u;
+            break;
+        default:
+            pageW = 64u;
+            pageH = 32u;
+            break;
+        }
+    }
+
+    struct PageMask512
+    {
+        std::array<uint64_t, 8> w{};
+
+        inline void setPage(uint32_t page)
+        {
+            page &= 511u;
+            w[page >> 6] |= (1ull << (page & 63u));
+        }
+
+        inline bool overlaps(const PageMask512 &o) const
+        {
+            return ((w[0] & o.w[0]) | (w[1] & o.w[1]) | (w[2] & o.w[2]) | (w[3] & o.w[3]) |
+                    (w[4] & o.w[4]) | (w[5] & o.w[5]) | (w[6] & o.w[6]) | (w[7] & o.w[7])) != 0ull;
+        }
+
+        inline void merge(const PageMask512 &o)
+        {
+            for (size_t i = 0; i < 8; ++i)
+                w[i] |= o.w[i];
+        }
+
+        static PageMask512 fromRect(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+        {
+            PageMask512 m{};
+            if (x1 < x0 || y1 < y0)
+                return m;
+            uint32_t pageW = 64u, pageH = 32u;
+            getPageExtentForPsm(psm, pageW, pageH);
+            const uint32_t basePage = bp >> 5;
+            const uint32_t rowStride = (bw * 64u) / pageW;
+            const uint32_t c0 = x0 / pageW;
+            const uint32_t c1 = x1 / pageW;
+            const uint32_t r0 = y0 / pageH;
+            const uint32_t r1 = y1 / pageH;
+            if ((r1 - r0 + 1u) * (c1 - c0 + 1u) >= 512u)
+            {
+                m.w.fill(~0ull);
+                return m;
+            }
+            for (uint32_t r = r0; r <= r1; ++r)
+            {
+                const uint32_t rowBase = basePage + r * rowStride;
+                for (uint32_t c = c0; c <= c1; ++c)
+                    m.setPage(rowBase + c);
+            }
+            return m;
+        }
+    };
+
+    template <GSMem::PixelStorageMode Mode, typename PageTableT>
+    void decodeLinearDirect(const PageTableT &pt,
+                            const uint8_t *vram,
+                            uint32_t tbp0,
+                            uint32_t tbw,
+                            int texW,
+                            int texH,
+                            const GSTexaReg &texa,
+                            uint8_t psm,
+                            uint32_t *dst)
+    {
+        for (int y = 0; y < texH; ++y)
+        {
+            uint32_t *row = dst + static_cast<size_t>(y) * static_cast<size_t>(texW);
+            for (int x = 0; x < texW; ++x)
+            {
+                const uint32_t out = GSMem::PixelStorageTraits<Mode>::Read(pt, vram, tbp0, tbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+                if constexpr (Mode == GSMem::C16 || Mode == GSMem::C16S || Mode == GSMem::Z16 || Mode == GSMem::Z16S)
+                    row[x] = applyTexa(texa, psm, Rgba5551ToRgba8888(static_cast<uint16_t>(out)));
+                else
+                    row[x] = applyTexa(texa, psm, out);
+            }
+        }
+    }
+
+    template <GSMem::PixelStorageMode Mode, typename PageTableT>
+    void decodeLinearIndexed(const PageTableT &pt,
+                             const uint8_t *vram,
+                             uint32_t tbp0,
+                             uint32_t tbw,
+                             int texW,
+                             int texH,
+                             const uint32_t *clut,
+                             uint32_t *dst)
+    {
+        for (int y = 0; y < texH; ++y)
+        {
+            uint32_t *row = dst + static_cast<size_t>(y) * static_cast<size_t>(texW);
+            for (int x = 0; x < texW; ++x)
+            {
+                const uint32_t idx = GSMem::PixelStorageTraits<Mode>::Read(pt, vram, tbp0, tbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+                row[x] = clut[static_cast<uint8_t>(idx)];
+            }
+        }
+    }
+
+    struct PerfStats
+    {
+        std::atomic<uint64_t> sprPx{0}, sprParCnt{0}, sprParPx{0}, sprNonParOverlap{0}, sprSmallPx{0}, sprLinPx{0}, sprSolidPx{0};
+        std::atomic<uint64_t> triBboxPx{0}, triInPx{0}, triZpassPx{0}, triLinPx{0};
+        std::atomic<int> gsPhase{0};
+        std::atomic<uint32_t> gsPrim{0};
+        std::atomic<uint64_t> ltcHits{0}, ltcDecodes{0}, ltcDecodePx{0}, ltcInvals{0}, ltcClutInvals{0}, ltcBigSkip{0}, ltcWarmSkip{0};
+        std::atomic<uint64_t> bbFlushes{0}, bbCmds{0}, bbNoAtomic{0}, bbZOverlap{0}, bbSelf{0};
+        std::atomic<int> traceMenuState{0}; // 0=idle, 1=active, 2=done
+        std::atomic<uint64_t> trTotal{0}, trScisRej{0}, trScisL{0}, trScisR{0}, trScisT{0}, trScisB{0}, trDenomRej{0}, trZeroZ{0}, trHugeCoord{0}, trZtest0{0}, trLarge{0};
+        void reset()
+        {
+            sprPx = 0; sprParCnt = 0; sprParPx = 0; sprNonParOverlap = 0; sprSmallPx = 0; sprLinPx = 0; sprSolidPx = 0;
+            triBboxPx = 0; triInPx = 0; triZpassPx = 0; triLinPx = 0;
+            ltcHits = 0; ltcDecodes = 0; ltcDecodePx = 0; ltcInvals = 0; ltcClutInvals = 0; ltcBigSkip = 0; ltcWarmSkip = 0;
+            bbFlushes = 0; bbCmds = 0; bbNoAtomic = 0; bbZOverlap = 0; bbSelf = 0;
+        }
+    };
+    PerfStats g_perfStats;
+
+    class LinearTexCache
+    {
+    public:
+        LinearTexCache() { m_clutSliceGen.fill(1u); }
+        struct Key
+        {
+            uint32_t tbp0 = 0;
+            uint32_t tbw = 0;
+            uint32_t psm = 0;
+            uint32_t texW = 0;
+            uint32_t texH = 0;
+            uint32_t texaPacked = 0;
+            uint32_t cpsm = 0;
+            uint32_t csm = 0;
+            uint32_t csa = 0;
+            uint32_t clutGen = 0;
+            bool operator==(const Key &o) const
+            {
+                return tbp0 == o.tbp0 && tbw == o.tbw && psm == o.psm &&
+                       texW == o.texW && texH == o.texH && texaPacked == o.texaPacked &&
+                       cpsm == o.cpsm && csm == o.csm && csa == o.csa && clutGen == o.clutGen;
+            }
+        };
+
+        struct KeyHash
+        {
+            size_t operator()(const Key &k) const noexcept
+            {
+                uint64_t h = 14695981039346656037ull;
+                auto mix = [&](uint32_t v)
+                {
+                    h ^= v;
+                    h *= 1099511628211ull;
+                };
+                mix(k.tbp0);
+                mix(k.tbw);
+                mix(k.psm);
+                mix((k.texW << 16) | k.texH);
+                mix(k.texaPacked);
+                mix(k.cpsm ^ (k.csm << 8) ^ (k.csa << 16));
+                mix(k.clutGen);
+                return static_cast<size_t>(h);
+            }
+        };
+
+        struct Entry
+        {
+            PageMask512 pages{};
+            uint32_t clutSliceMask = 0u;
+            uint64_t lastUse = 0u;
+            std::shared_ptr<const std::vector<uint32_t>> pixels;
+        };
+
+        struct WarmEntry
+        {
+            Key key{};
+            PageMask512 pages{};
+            uint32_t clutSliceMask = 0u;
+            uint32_t hits = 0u;
+            uint64_t accumArea = 0u;
+        };
+
+        void bindVram(const uint8_t *vram)
+        {
+            if (m_vram != vram)
+            {
+                m_vram = vram;
+                clear();
+            }
+        }
+
+        void clear()
+        {
+            m_entries.clear();
+            m_activePages.w.fill(0ull);
+            m_warm.clear();
+            m_totalPixels = 0u;
+            m_clutSliceGen.fill(1u);
+            m_lastFbKeyValid = false;
+        }
+
+        void bumpClutSlices(uint32_t changedMask)
+        {
+            if (changedMask == 0u)
+                return;
+            for (uint32_t s = 0u; s < 32u; ++s)
+            {
+                if ((changedMask & (1u << s)) != 0u)
+                    ++m_clutSliceGen[s];
+            }
+            for (auto it = m_warm.begin(); it != m_warm.end();)
+            {
+                if ((it->clutSliceMask & changedMask) != 0u)
+                    it = m_warm.erase(it);
+                else
+                    ++it;
+            }
+            bool removed = false;
+            for (auto it = m_entries.begin(); it != m_entries.end();)
+            {
+                if ((it->second.clutSliceMask & changedMask) != 0u)
+                {
+                    m_totalPixels -= it->second.pixels->size();
+                    it = m_entries.erase(it);
+                    removed = true;
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+            if (removed)
+            {
+                g_perfStats.ltcClutInvals.fetch_add(1u, std::memory_order_relaxed);
+                rebuildActiveMask();
+            }
+        }
+
+        void invalidateMask(const PageMask512 &mask)
+        {
+            if (!m_warm.empty())
+            {
+                for (auto it = m_warm.begin(); it != m_warm.end();)
+                {
+                    if (it->pages.overlaps(mask))
+                        it = m_warm.erase(it);
+                    else
+                        ++it;
+                }
+            }
+            if (!m_activePages.overlaps(mask))
+                return;
+            bool removed = false;
+            for (auto it = m_entries.begin(); it != m_entries.end();)
+            {
+                if (it->second.pages.overlaps(mask))
+                {
+                    m_totalPixels -= it->second.pixels->size();
+                    it = m_entries.erase(it);
+                    removed = true;
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+            if (removed)
+            {
+                g_perfStats.ltcInvals.fetch_add(1u, std::memory_order_relaxed);
+                rebuildActiveMask();
+            }
+        }
+
+        void invalidateRect(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+        {
+            if (m_entries.empty() && m_warm.empty())
+                return;
+            const PageMask512 mask = PageMask512::fromRect(psm, bp, bw, x0, y0, x1, y1);
+            invalidateMask(mask);
+        }
+
+        void invalidateDrawRegion(uint32_t fpsm, uint32_t fbp, uint32_t fbw,
+                                  uint32_t zpsm, uint32_t zbp, bool zwrite,
+                                  uint32_t sx0, uint32_t sy0, uint32_t sx1, uint32_t sy1)
+        {
+            if (m_entries.empty() && m_warm.empty())
+                return;
+            if (!m_lastFbKeyValid ||
+                m_lastFpsm != fpsm || m_lastFbp != fbp || m_lastFbw != fbw ||
+                m_lastZpsm != zpsm || m_lastZbp != zbp || m_lastZwrite != zwrite ||
+                m_lastSx0 != sx0 || m_lastSy0 != sy0 || m_lastSx1 != sx1 || m_lastSy1 != sy1)
+            {
+                m_lastFbKeyValid = true;
+                m_lastFpsm = fpsm;
+                m_lastFbp = fbp;
+                m_lastFbw = fbw;
+                m_lastZpsm = zpsm;
+                m_lastZbp = zbp;
+                m_lastZwrite = zwrite;
+                m_lastSx0 = sx0;
+                m_lastSy0 = sy0;
+                m_lastSx1 = sx1;
+                m_lastSy1 = sy1;
+                m_lastFbMask = PageMask512::fromRect(fpsm, fbp, fbw, sx0, sy0, sx1, sy1);
+                if (zwrite)
+                    m_lastFbMask.merge(PageMask512::fromRect(zpsm, zbp, fbw, sx0, sy0, sx1, sy1));
+            }
+            invalidateMask(m_lastFbMask);
+        }
+
+        std::shared_ptr<const std::vector<uint32_t>> acquire(const uint8_t *vram,
+                                                             const GSTex0Reg &tex,
+                                                             const GSTexaReg &texa,
+                                                             int texW,
+                                                             int texH,
+                                                             bool isIndexed,
+                                                             const std::array<uint16_t, 512> &rawClut,
+                                                             uint64_t primArea)
+        {
+            if (!vram || texW <= 0 || texH <= 0)
+                return nullptr;
+            const size_t area = static_cast<size_t>(texW) * static_cast<size_t>(texH);
+            if (area > 524288u)
+            {
+                g_perfStats.ltcBigSkip.fetch_add(1u, std::memory_order_relaxed);
+                static uint32_t s_bigDbg = 0;
+                if (g_perfStats.gsPrim.load(std::memory_order_relaxed) >= 200000u && s_bigDbg < 8u)
+                {
+                    ++s_bigDbg;
+                    std::cout << "[ltc:big] tbp0=" << tex.tbp0 << " tbw=" << static_cast<uint32_t>(tex.tbw)
+                              << " psm=0x" << std::hex << static_cast<uint32_t>(tex.psm) << std::dec
+                              << " size=" << texW << "x" << texH << " primArea=" << primArea << std::endl;
+                }
+                return nullptr;
+            }
+
+            Key key{};
+            key.tbp0 = tex.tbp0;
+            key.tbw = tex.tbw;
+            key.psm = tex.psm;
+            key.texW = static_cast<uint32_t>(texW);
+            key.texH = static_cast<uint32_t>(texH);
+            key.texaPacked = static_cast<uint32_t>(texa.ta0) |
+                             (static_cast<uint32_t>(texa.aem & 1u) << 8u) |
+                             (static_cast<uint32_t>(texa.ta1) << 16u);
+            uint32_t clutSliceMask = 0u;
+            if (isIndexed)
+            {
+                const bool sixteenBit = tex.cpsm == GS_PSM_CT16 || tex.cpsm == GS_PSM_CT16S;
+                const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
+                const uint32_t baseSlice = static_cast<uint32_t>(tex.csa) & csaMask;
+                if (isFourBitIndexedPsm(tex.psm))
+                {
+                    clutSliceMask = (1u << baseSlice);
+                }
+                else if (!sixteenBit && tex.csm == 0u)
+                {
+                    clutSliceMask = 0xFFFFu;
+                }
+                else
+                {
+                    const uint32_t sliceMod = sixteenBit ? 32u : 16u;
+                    for (uint32_t i = 0u; i < 16u; ++i)
+                        clutSliceMask |= (1u << ((baseSlice + i) % sliceMod));
+                }
+                uint32_t genHash = 2166136261u;
+                for (uint32_t s = 0u; s < 32u; ++s)
+                {
+                    if ((clutSliceMask & (1u << s)) != 0u)
+                    {
+                        genHash ^= m_clutSliceGen[s] + s * 2654435761u;
+                        genHash *= 16777619u;
+                    }
+                }
+                key.cpsm = tex.cpsm;
+                key.csm = tex.csm;
+                key.csa = tex.csa;
+                key.clutGen = genHash ? genHash : 1u;
+            }
+
+            auto it = m_entries.find(key);
+            if (it != m_entries.end())
+            {
+                it->second.lastUse = ++m_useClock;
+                g_perfStats.ltcHits.fetch_add(1u, std::memory_order_relaxed);
+                return it->second.pixels;
+            }
+
+            const PageMask512 pages = PageMask512::fromRect(tex.psm, tex.tbp0, tex.tbw, 0u, 0u, static_cast<uint32_t>(texW - 1), static_cast<uint32_t>(texH - 1));
+            const uint32_t minHits = (area > 65536u) ? 3u : 2u;
+            const uint64_t minArea = (area <= 16384u) ? (area / 4u) : ((area <= 65536u) ? (area / 2u) : static_cast<uint64_t>(area));
+            auto wit = m_warm.end();
+            for (auto p = m_warm.begin(); p != m_warm.end(); ++p)
+            {
+                if (p->key == key)
+                {
+                    wit = p;
+                    break;
+                }
+            }
+            if (wit == m_warm.end())
+            {
+                if (m_warm.size() >= 32u)
+                    m_warm.erase(m_warm.begin());
+                m_warm.push_back(WarmEntry{key, pages, clutSliceMask, 1u, primArea});
+                g_perfStats.ltcWarmSkip.fetch_add(1u, std::memory_order_relaxed);
+                return nullptr;
+            }
+            ++wit->hits;
+            wit->accumArea += primArea;
+            if (wit->hits < minHits || wit->accumArea < minArea)
+            {
+                g_perfStats.ltcWarmSkip.fetch_add(1u, std::memory_order_relaxed);
+                return nullptr;
+            }
+            m_warm.erase(wit);
+
+            std::array<uint32_t, 256> localClut{};
+            if (isIndexed)
+            {
+                const bool sixteenBit = tex.cpsm == GS_PSM_CT16 || tex.cpsm == GS_PSM_CT16S;
+                const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
+                const uint32_t clutBase = (static_cast<uint32_t>(tex.csa) & csaMask) << 4u;
+                const bool fourBit = isFourBitIndexedPsm(tex.psm);
+                const bool eightBit = isEightBitIndexedPsm(tex.psm);
+                const uint32_t count = fourBit ? 16u : 256u;
+                for (uint32_t ci = 0u; ci < count; ++ci)
+                {
+                    uint32_t clutIndex = (clutBase + ci) & (sixteenBit ? 0x1FFu : 0x0FFu);
+                    if (!sixteenBit && tex.csm == 0u && eightBit)
+                    {
+                        const uint32_t block = std::min((ci & 0xF0u) + clutBase, 240u);
+                        clutIndex = block + (ci & 0x0Fu);
+                    }
+                    switch (tex.cpsm)
+                    {
+                    case GS_PSM_CT32:
+                        localClut[ci] = applyTexa(texa, tex.cpsm, static_cast<uint32_t>(rawClut[clutIndex]) | (static_cast<uint32_t>(rawClut[clutIndex + 256u]) << 16u));
+                        break;
+                    case GS_PSM_CT24:
+                        localClut[ci] = applyTexa(texa, tex.cpsm, (static_cast<uint32_t>(rawClut[clutIndex]) | (static_cast<uint32_t>(rawClut[clutIndex + 256u]) << 16u)) & 0x00FFFFFFu);
+                        break;
+                    case GS_PSM_CT16:
+                    case GS_PSM_CT16S:
+                        localClut[ci] = applyTexa(texa, tex.cpsm, Rgba5551ToRgba8888(rawClut[clutIndex]));
+                        break;
+                    default:
+                        localClut[ci] = 0xFFFF00FFu;
+                        break;
+                    }
+                }
+            }
+            const uint32_t *predecodedClut = localClut.data();
+
+            while (m_entries.size() >= 128u || (m_totalPixels + area) > 4194304u)
+            {
+                if (!evictOldest())
+                    break;
+            }
+
+            auto pixelVec = std::make_shared<std::vector<uint32_t>>(area);
+            uint32_t *dst = pixelVec->data();
+            switch (tex.psm)
+            {
+            case GS_PSM_CT32:
+                decodeLinearDirect<GSMem::C32>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                break;
+            case GS_PSM_CT24:
+                decodeLinearDirect<GSMem::C24>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                break;
+            case GS_PSM_CT16:
+                decodeLinearDirect<GSMem::C16>(GSMem::PageTableC16, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                break;
+            case GS_PSM_CT16S:
+                decodeLinearDirect<GSMem::C16S>(GSMem::PageTableC16S, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                break;
+            case GS_PSM_Z32:
+                decodeLinearDirect<GSMem::Z32>(GSMem::PageTableZ32, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                break;
+            case GS_PSM_Z24:
+                decodeLinearDirect<GSMem::Z24>(GSMem::PageTableZ32, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                break;
+            case GS_PSM_Z16:
+                decodeLinearDirect<GSMem::Z16>(GSMem::PageTableZ16, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                break;
+            case GS_PSM_Z16S:
+                decodeLinearDirect<GSMem::Z16S>(GSMem::PageTableZ16S, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                break;
+            case GS_PSM_T8:
+                decodeLinearIndexed<GSMem::P8>(GSMem::PageTableP8, vram, tex.tbp0, tex.tbw, texW, texH, predecodedClut, dst);
+                break;
+            case GS_PSM_T8H:
+                decodeLinearIndexed<GSMem::P8H>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, texW, texH, predecodedClut, dst);
+                break;
+            case GS_PSM_T4:
+                decodeLinearIndexed<GSMem::P4>(GSMem::PageTableP4, vram, tex.tbp0, tex.tbw, texW, texH, predecodedClut, dst);
+                break;
+            case GS_PSM_T4HL:
+                decodeLinearIndexed<GSMem::P4HL>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, texW, texH, predecodedClut, dst);
+                break;
+            case GS_PSM_T4HH:
+                decodeLinearIndexed<GSMem::P4HH>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, texW, texH, predecodedClut, dst);
+                break;
+            default:
+                return nullptr;
+            }
+
+            Entry entry{};
+            entry.lastUse = ++m_useClock;
+            entry.pages = pages;
+            entry.clutSliceMask = clutSliceMask;
+            entry.pixels = std::move(pixelVec);
+            m_totalPixels += area;
+            m_activePages.merge(entry.pages);
+            auto [ins, ok] = m_entries.emplace(key, std::move(entry));
+            g_perfStats.ltcDecodes.fetch_add(1u, std::memory_order_relaxed);
+            g_perfStats.ltcDecodePx.fetch_add(area, std::memory_order_relaxed);
+            return ins->second.pixels;
+        }
+
+    private:
+        void rebuildActiveMask()
+        {
+            m_activePages.w.fill(0ull);
+            for (const auto &kv : m_entries)
+                m_activePages.merge(kv.second.pages);
+        }
+
+        bool evictOldest()
+        {
+            if (m_entries.empty())
+                return false;
+            auto oldest = m_entries.begin();
+            for (auto it = m_entries.begin(); it != m_entries.end(); ++it)
+            {
+                if (it->second.lastUse < oldest->second.lastUse)
+                    oldest = it;
+            }
+            m_totalPixels -= oldest->second.pixels->size();
+            m_entries.erase(oldest);
+            rebuildActiveMask();
+            return true;
+        }
+
+        const uint8_t *m_vram = nullptr;
+        std::unordered_map<Key, Entry, KeyHash> m_entries;
+        std::vector<WarmEntry> m_warm;
+        PageMask512 m_activePages{};
+        size_t m_totalPixels = 0u;
+        uint64_t m_useClock = 0u;
+        std::array<uint32_t, 32> m_clutSliceGen{};
+        bool m_lastFbKeyValid = false;
+        uint32_t m_lastFpsm = 0u, m_lastFbp = 0u, m_lastFbw = 0u;
+        uint32_t m_lastZpsm = 0u, m_lastZbp = 0u;
+        bool m_lastZwrite = false;
+        uint32_t m_lastSx0 = 0u, m_lastSy0 = 0u, m_lastSx1 = 0u, m_lastSy1 = 0u;
+        PageMask512 m_lastFbMask{};
+    };
+
+    LinearTexCache &linearTexCacheFor(const void *owner)
+    {
+        static std::atomic<const void *> s_primaryOwner{nullptr};
+        static LinearTexCache s_primaryCache;
+        const void *primary = s_primaryOwner.load(std::memory_order_acquire);
+        if (primary == owner)
+            return s_primaryCache;
+
+        static std::mutex s_cacheMapMutex;
+        static std::unordered_map<const void *, LinearTexCache> s_otherCaches;
+        std::lock_guard<std::mutex> lock(s_cacheMapMutex);
+        if (s_primaryOwner.load(std::memory_order_relaxed) == nullptr)
+        {
+            s_primaryOwner.store(owner, std::memory_order_release);
+            return s_primaryCache;
+        }
+        if (s_primaryOwner.load(std::memory_order_relaxed) == owner)
+            return s_primaryCache;
+        return s_otherCaches[owner];
+    }
+
+    void bandBatcherReset(const void *owner);
+    void bandBatcherOnClutChanged(const void *owner);
+    void bandBatcherFlush(const void *owner, LinearTexCache &ltc);
+
+    void registerCrashTrace();
+    void ensureWatchdog()
+    {
+        static bool started = []()
+        {
+            registerCrashTrace();
+            std::thread([]()
+            {
+                for (;;)
+                {
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                    std::cerr << "[watchdog] prim=" << g_perfStats.gsPrim.load(std::memory_order_relaxed)
+                              << " phase=" << g_perfStats.gsPhase.load(std::memory_order_relaxed)
+                              << " ltc[h=" << g_perfStats.ltcHits.load(std::memory_order_relaxed)
+                              << " dec=" << g_perfStats.ltcDecodes.load(std::memory_order_relaxed)
+                              << " decPx=" << g_perfStats.ltcDecodePx.load(std::memory_order_relaxed)
+                              << " inv=" << g_perfStats.ltcInvals.load(std::memory_order_relaxed) << "]"
+                              << std::endl;
+                }
+            }).detach();
+            return true;
+        }();
+        (void)started;
     }
 }
 
@@ -545,6 +1761,10 @@ void GSCpuBackend::ResetUnlocked()
     m_clut.fill(0u);
     m_clutCbp.fill(0u);
     m_texturePageCache.Invalidate();
+    bandBatcherReset(this);
+    LinearTexCache &ltc = linearTexCacheFor(this);
+    ltc.bindVram(m_vram);
+    ltc.clear();
     m_transfer = {};
     m_transfer.direction = 3u;
     m_transferState = {};
@@ -600,6 +1820,7 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 
 void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
+    m_texturePageCache.Invalidate();
     const bool fourBit = isFourBitIndexedPsm(tex0.psm);
     const bool sixteenBit = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S;
     const bool thirtyTwoBit = tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
@@ -613,6 +1834,7 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
     const bool loadCsm1Suffix = tex0.csm == 0u && thirtyTwoBit && !fourBit;
     const uint32_t firstEntry = loadCsm1Suffix ? destinationBase : 0u;
 
+    uint32_t changedSliceMask = 0u;
     for (uint32_t entry = firstEntry; entry < entryCount; ++entry)
     {
         uint32_t sourceX = 0u;
@@ -632,39 +1854,59 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
             sourceY = static_cast<uint32_t>(texclut.cov);
         }
 
-        const uint32_t raw = ReadTextureVramUnlocked(tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY); 
+        const uint32_t raw = ReadTextureVramUnlocked(tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY);
         const uint32_t destination = (loadCsm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
         if (sixteenBit)
         {
-            m_clut[destination] = static_cast<uint16_t>(raw);
+            const uint16_t val = static_cast<uint16_t>(raw);
+            if (m_clut[destination] != val)
+            {
+                m_clut[destination] = val;
+                changedSliceMask |= (1u << (destination >> 4u));
+            }
         }
         else
         {
-            m_clut[destination] = static_cast<uint16_t>(raw & 0xFFFFu);
-            m_clut[destination + 256u] = static_cast<uint16_t>(raw >> 16u);
+            const uint16_t lo = static_cast<uint16_t>(raw & 0xFFFFu);
+            const uint16_t hi = static_cast<uint16_t>(raw >> 16u);
+            if (m_clut[destination] != lo || m_clut[destination + 256u] != hi)
+            {
+                m_clut[destination] = lo;
+                m_clut[destination + 256u] = hi;
+                changedSliceMask |= (1u << (destination >> 4u));
+            }
         }
+    }
+    if (changedSliceMask != 0u)
+    {
+        bandBatcherOnClutChanged(this);
+        linearTexCacheFor(this).bumpClutSlices(changedSliceMask);
     }
 }
 
 void GSCpuBackend::Flush()
 {
-    // CPU backend is immediate. GPU backends may submit command buffers here.
+    std::lock_guard<std::mutex> lock(m_mutex);
+    bandBatcherFlush(this, linearTexCacheFor(this));
 }
 
 void GSCpuBackend::TextureFlush()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    bandBatcherFlush(this, linearTexCacheFor(this));
     m_texturePageCache.Invalidate();
 }
 
 void GSCpuBackend::Sync(GSSyncReason)
 {
-    // CPU backend is immediate. GPU backends may wait on fences/readbacks here.
+    std::lock_guard<std::mutex> lock(m_mutex);
+    bandBatcherFlush(this, linearTexCacheFor(this));
 }
 
 uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    bandBatcherFlush(this, linearTexCacheFor(this));
     return ReadVramUnlocked(psm, base, bw, x, y);
 }
 
@@ -680,13 +1922,15 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
     if (!m_vram)
         return 0u;
 
-    return GSMem::ReadTexture(m_texturePageCache, m_vram, psm, base, bw, x, y);
+    return m_readVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y);
 }
 
 void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    bandBatcherFlush(this, linearTexCacheFor(this));
     WriteVramUnlocked(psm, base, bw, x, y, value);
+    linearTexCacheFor(this).invalidateRect(psm, base, std::max<uint32_t>(bw, 1u), x, y, x, y);
 }
 
 void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
@@ -699,6 +1943,7 @@ void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, u
 void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    bandBatcherFlush(this, linearTexCacheFor(this));
     if (!m_vram || m_vramSize == 0u)
     {
         out.clear();
@@ -722,8 +1967,139 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
 {
     const GSDrawState &state = batch.state;
     const auto &ctx = state.context;
+    const uint32_t primitiveIndex = s_debugPrimitiveCount.fetch_add(1u, std::memory_order_relaxed);
+    static uint32_t s_lastFbp = 0xFFFFFFFFu;
+    static uint64_t s_spriteNs = 0u, s_triNs = 0u, s_otherNs = 0u;
+    static uint32_t s_spriteCnt = 0u, s_triCnt = 0u;
+    if (s_lastFbp != 140u && ctx.frame.fbp == 140u)
+    {
+        const auto tf0 = std::chrono::steady_clock::now();
+        bandBatcherFlush(this, linearTexCacheFor(this));
+        const uint64_t flushNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tf0).count());
+        std::cout << "[enter-140] prim=" << primitiveIndex
+                  << " alpha=0x" << std::hex << ctx.alpha << std::dec
+                  << " spriteMs=" << (s_spriteNs / 1000000.0) << "(" << s_spriteCnt << ")"
+                  << " triMs=" << (s_triNs / 1000000.0) << "(" << s_triCnt << ")"
+                  << " otherMs=" << (s_otherNs / 1000000.0)
+                  << " tailFlushMs=" << (flushNs / 1000000.0)
+                  << " spr[px=" << g_perfStats.sprPx.load()
+                  << " parCnt=" << g_perfStats.sprParCnt.load()
+                  << " parPx=" << g_perfStats.sprParPx.load()
+                  << " overlap=" << g_perfStats.sprNonParOverlap.load()
+                  << " smallPx=" << g_perfStats.sprSmallPx.load()
+                  << " linPx=" << g_perfStats.sprLinPx.load()
+                  << " solidPx=" << g_perfStats.sprSolidPx.load() << "]"
+                  << " tri[bbox=" << g_perfStats.triBboxPx.load()
+                  << " in=" << g_perfStats.triInPx.load()
+                  << " zpass=" << g_perfStats.triZpassPx.load()
+                  << " lin=" << g_perfStats.triLinPx.load() << "]"
+                  << " ltc[h=" << g_perfStats.ltcHits.load()
+                  << " dec=" << g_perfStats.ltcDecodes.load()
+                  << " inv=" << g_perfStats.ltcInvals.load()
+                  << " clInv=" << g_perfStats.ltcClutInvals.load()
+                  << " big=" << g_perfStats.ltcBigSkip.load()
+                  << " warm=" << g_perfStats.ltcWarmSkip.load() << "]"
+                  << " bb[flush=" << g_perfStats.bbFlushes.load() << " cmds=" << g_perfStats.bbCmds.load()
+                  << " noAtom=" << g_perfStats.bbNoAtomic.load() << " zOv=" << g_perfStats.bbZOverlap.load()
+                  << " self=" << g_perfStats.bbSelf.load() << "]"
+                  << std::endl;
+        g_perfStats.reset();
+        s_spriteNs = 0u;
+        s_triNs = 0u;
+        s_otherNs = 0u;
+        s_spriteCnt = 0u;
+        s_triCnt = 0u;
+        if (primitiveIndex >= 470000u && g_perfStats.traceMenuState.load() == 0)
+            g_perfStats.traceMenuState.store(1);
+        else if (g_perfStats.traceMenuState.load() == 1)
+        {
+            g_perfStats.traceMenuState.store(2);
+            std::cout << "[tri-diag] total=" << g_perfStats.trTotal.load()
+                      << " scisRej=" << g_perfStats.trScisRej.load()
+                      << "(L=" << g_perfStats.trScisL.load()
+                      << ",R=" << g_perfStats.trScisR.load()
+                      << ",T=" << g_perfStats.trScisT.load()
+                      << ",B=" << g_perfStats.trScisB.load() << ")"
+                      << " denomRej=" << g_perfStats.trDenomRej.load()
+                      << " ztest0=" << g_perfStats.trZtest0.load()
+                      << " zeroZ=" << g_perfStats.trZeroZ.load()
+                      << " hugeCoord=" << g_perfStats.trHugeCoord.load()
+                      << " large=" << g_perfStats.trLarge.load() << std::endl;
+        }
+    }
+    s_lastFbp = ctx.frame.fbp;
+
+    if (g_perfStats.traceMenuState.load(std::memory_order_relaxed) == 1)
+    {
+        static uint32_t s_lastFbpT = 0xFFFFFFFFu, s_lastZbpT = 0xFFFFFFFFu, s_lastTbpT = 0xFFFFFFFFu;
+        static uint64_t s_lastTestT = ~0ull, s_lastAlphaT = ~0ull;
+        static uint8_t s_lastTypeT = 0xFFu, s_lastTmeT = 0xFFu;
+        static uint32_t s_passCount = 0u;
+        const uint32_t curTbp = state.prim.tme ? ctx.tex0.tbp0 : 0xFFFFFFFFu;
+        if (ctx.frame.fbp != s_lastFbpT || ctx.zbuf.zbp != s_lastZbpT || curTbp != s_lastTbpT ||
+            ctx.test != s_lastTestT || ctx.alpha != s_lastAlphaT ||
+            state.prim.type != s_lastTypeT || state.prim.tme != s_lastTmeT)
+        {
+            if (s_passCount < 160u)
+            {
+                ++s_passCount;
+                std::cout << "[menu-trace] prim=" << primitiveIndex
+                          << " type=" << static_cast<uint32_t>(state.prim.type)
+                          << " tme=" << static_cast<uint32_t>(state.prim.tme)
+                          << " abe=" << static_cast<uint32_t>(state.prim.abe)
+                          << " fbp=" << ctx.frame.fbp << "(psm=0x" << std::hex << static_cast<uint32_t>(ctx.frame.psm) << ",fbmsk=0x" << ctx.frame.fbmsk << ")"
+                          << " zbp=" << std::dec << ctx.zbuf.zbp << "(zmsk=" << static_cast<uint32_t>(ctx.zbuf.zmask) << ")"
+                          << " test=0x" << std::hex << ctx.test
+                          << " alpha=0x" << ctx.alpha
+                          << " fog=" << std::dec << static_cast<uint32_t>(state.prim.fge)
+                          << " tex=(tbp0=" << curTbp << ",psm=0x" << std::hex << static_cast<uint32_t>(ctx.tex0.psm)
+                          << ",tfx=" << std::dec << static_cast<uint32_t>(ctx.tex0.tfx)
+                          << ",tcc=" << static_cast<uint32_t>(ctx.tex0.tcc) << ")"
+                          << " scis=(" << ctx.scissor.x0 << "," << ctx.scissor.y0 << ")-(" << ctx.scissor.x1 << "," << ctx.scissor.y1 << ")"
+                          << " v0=(" << (batch.vertices[0].x - (ctx.xyoffset.ofx >> 4)) << "," << (batch.vertices[0].y - (ctx.xyoffset.ofy >> 4)) << ",z=" << batch.vertices[0].z << ",a=" << static_cast<uint32_t>(batch.vertices[0].a) << ")"
+                          << std::endl;
+            }
+            s_lastFbpT = ctx.frame.fbp;
+            s_lastZbpT = ctx.zbuf.zbp;
+            s_lastTbpT = curTbp;
+            s_lastTestT = ctx.test;
+            s_lastAlphaT = ctx.alpha;
+            s_lastTypeT = state.prim.type;
+            s_lastTmeT = state.prim.tme;
+        }
+        static bool s_dumped3d = false, s_dumpedPost = false;
+        if (!s_dumped3d && ctx.frame.fbp == 426u)
+        {
+            s_dumped3d = true;
+            bandBatcherFlush(this, linearTexCacheFor(this));
+            std::ofstream f("D:/american_wasteland_recomp/logs/dbg_3d.ppm", std::ios::binary);
+            f << "P6\n640 448\n255\n";
+            for (uint32_t y = 0; y < 448u; ++y)
+                for (uint32_t x = 0; x < 640u; ++x)
+                {
+                    uint32_t p = readVramFast(GS_PSM_CT32, m_vram, 0u, 10u, x, y);
+                    char rgb[3]{static_cast<char>(p & 0xFFu), static_cast<char>((p >> 8) & 0xFFu), static_cast<char>((p >> 16) & 0xFFu)};
+                    f.write(rgb, 3);
+                }
+        }
+        if (s_dumped3d && !s_dumpedPost && ctx.frame.fbp == 0u && primitiveIndex >= 483930u && ctx.tex0.tbp0 == 4480u)
+        {
+            s_dumpedPost = true;
+            bandBatcherFlush(this, linearTexCacheFor(this));
+            std::ofstream f("D:/american_wasteland_recomp/logs/dbg_post.ppm", std::ios::binary);
+            f << "P6\n640 448\n255\n";
+            for (uint32_t y = 0; y < 448u; ++y)
+                for (uint32_t x = 0; x < 640u; ++x)
+                {
+                    uint32_t p = readVramFast(GS_PSM_CT32, m_vram, 0u, 10u, x, y);
+                    char rgb[3]{static_cast<char>(p & 0xFFu), static_cast<char>((p >> 8) & 0xFFu), static_cast<char>((p >> 16) & 0xFFu)};
+                    f.write(rgb, 3);
+                }
+        }
+    }
+
     PS2_IF_AGRESSIVE_LOGS({
-        const uint32_t primitiveIndex = s_debugPrimitiveCount.fetch_add(1u, std::memory_order_relaxed);
+        const uint32_t primitiveIndex = s_debugPrimitiveCount.load(std::memory_order_relaxed);
         if (primitiveIndex < 64u)
         {
             std::cout << "[gs:prim] idx=" << primitiveIndex
@@ -830,27 +2206,59 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
 
 
 
+    ensureWatchdog();
+    g_perfStats.gsPrim.store(primitiveIndex, std::memory_order_relaxed);
+    const auto t0 = std::chrono::steady_clock::now();
     switch (state.prim.type)
     {
     case GS_PRIM_SPRITE:
+        g_perfStats.gsPhase.store(1, std::memory_order_relaxed);
         DrawSprite(batch);
+        g_perfStats.gsPhase.store(0, std::memory_order_relaxed);
+        ++s_spriteCnt;
+        s_spriteNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         break;
     case GS_PRIM_TRIANGLE:
     case GS_PRIM_TRISTRIP:
     case GS_PRIM_TRIFAN:
+        g_perfStats.gsPhase.store(4, std::memory_order_relaxed);
         DrawTriangle(batch);
+        g_perfStats.gsPhase.store(0, std::memory_order_relaxed);
+        ++s_triCnt;
+        s_triNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         break;
     case GS_PRIM_LINE:
     case GS_PRIM_LINESTRIP:
+        bandBatcherFlush(this, linearTexCacheFor(this));
         DrawLine(batch);
+        linearTexCacheFor(this).invalidateDrawRegion(ctx.frame.psm,
+                                              GSInternal::framePageBaseToBlock(ctx.frame.fbp),
+                                              std::max<uint32_t>(ctx.frame.fbw, 1u),
+                                              ctx.zbuf.psm,
+                                              GSInternal::framePageBaseToBlock(ctx.zbuf.zbp),
+                                              !ctx.zbuf.zmask,
+                                              ctx.scissor.x0, ctx.scissor.y0, ctx.scissor.x1, ctx.scissor.y1);
+        s_otherNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         break;
     case GS_PRIM_POINT:
     {
+        bandBatcherFlush(this, linearTexCacheFor(this));
         const GSVertex &v = batch.vertices[0];
         const auto &ctx = state.context;
         int px = static_cast<int>(v.x) - (ctx.xyoffset.ofx >> 4);
         int py = static_cast<int>(v.y) - (ctx.xyoffset.ofy >> 4);
         WritePixel(state, px, py, static_cast<u32>(v.z), v.r, v.g, v.b, v.a, v.fog);
+        if (px >= ctx.scissor.x0 && px <= ctx.scissor.x1 && py >= ctx.scissor.y0 && py <= ctx.scissor.y1)
+        {
+            linearTexCacheFor(this).invalidateDrawRegion(ctx.frame.psm,
+                                                  GSInternal::framePageBaseToBlock(ctx.frame.fbp),
+                                                  std::max<uint32_t>(ctx.frame.fbw, 1u),
+                                                  ctx.zbuf.psm,
+                                                  GSInternal::framePageBaseToBlock(ctx.zbuf.zbp),
+                                                  !ctx.zbuf.zmask,
+                                                  ctx.scissor.x0, ctx.scissor.y0, ctx.scissor.x1, ctx.scissor.y1);
+        }
+        s_otherNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         break;
     }
     default:
@@ -1176,21 +2584,676 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
            (static_cast<uint32_t>(a) << 24);
 }
 
+namespace
+{
+    FastFbContext makeFastFb(const GSDrawState &state, uint8_t *vram)
+    {
+        FastFbContext fb;
+        const auto &ctx = state.context;
+        fb.vram = vram;
+        fb.fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+        fb.fbw = std::max<uint32_t>(ctx.frame.fbw, 1u);
+        fb.fpsm = ctx.frame.psm;
+        fb.zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
+        fb.zpsm = ctx.zbuf.psm;
+        fb.testReg = ctx.test;
+        fb.ztestMethod = static_cast<uint32_t>((ctx.test >> 17) & 3u);
+        fb.ateEnabled = (ctx.test & 0x1ull) != 0ull;
+        fb.is16BitFb = (fb.fpsm == GS_PSM_CT16 || fb.fpsm == GS_PSM_CT16S);
+        fb.is24BitFb = (fb.fpsm == GS_PSM_CT24);
+        fb.is32BitFb = (fb.fpsm == GS_PSM_CT32);
+        fb.dateEnabled = ((ctx.test >> 14) & 0x1u) != 0u && (fb.is32BitFb || fb.is16BitFb);
+        fb.fge = state.prim.fge;
+        fb.fogR = state.fogR;
+        fb.fogG = state.fogG;
+        fb.fogB = state.fogB;
+        fb.abe = state.prim.abe;
+        fb.pabe = state.pabe;
+        fb.alphaAsel = static_cast<uint8_t>(ctx.alpha & 3u);
+        fb.alphaBsel = static_cast<uint8_t>((ctx.alpha >> 2) & 3u);
+        fb.alphaCsel = static_cast<uint8_t>((ctx.alpha >> 4) & 3u);
+        fb.alphaDsel = static_cast<uint8_t>((ctx.alpha >> 6) & 3u);
+        fb.alphaFix = static_cast<uint8_t>((ctx.alpha >> 32) & 0xFFu);
+        fb.fbmsk = ctx.frame.fbmsk;
+        fb.fbaSet = (ctx.fba & 0x1ull) != 0ull && !fb.is24BitFb;
+        fb.zwriteAllowed = !ctx.zbuf.zmask;
+        return fb;
+    }
+
+    uint32_t decodeClutEntry(const std::array<uint16_t, 512> &clut,
+                             const GSTexaReg &texa,
+                             uint8_t index,
+                             uint8_t cpsm,
+                             uint8_t csm,
+                             uint8_t csa,
+                             uint8_t sourcePsm)
+    {
+        const bool sixteenBit = cpsm == GS_PSM_CT16 || cpsm == GS_PSM_CT16S;
+        const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
+        const uint32_t clutBase = (static_cast<uint32_t>(csa) & csaMask) << 4u;
+        const uint32_t sourceIndex = isFourBitIndexedPsm(sourcePsm)
+                                         ? (static_cast<uint32_t>(index) & 0x0Fu)
+                                         : static_cast<uint32_t>(index);
+        uint32_t clutIndex = (clutBase + sourceIndex) & (sixteenBit ? 0x1FFu : 0x0FFu);
+        if (!sixteenBit && csm == 0u && isEightBitIndexedPsm(sourcePsm))
+        {
+            const uint32_t block = std::min((sourceIndex & 0xF0u) + clutBase, 240u);
+            clutIndex = block + (sourceIndex & 0x0Fu);
+        }
+        switch (cpsm)
+        {
+        case GS_PSM_CT32:
+            return applyTexa(texa, cpsm, static_cast<uint32_t>(clut[clutIndex]) | (static_cast<uint32_t>(clut[clutIndex + 256u]) << 16u));
+        case GS_PSM_CT24:
+            return applyTexa(texa, cpsm, (static_cast<uint32_t>(clut[clutIndex]) | (static_cast<uint32_t>(clut[clutIndex + 256u]) << 16u)) & 0x00FFFFFFu);
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+            return applyTexa(texa, cpsm, Rgba5551ToRgba8888(clut[clutIndex]));
+        default:
+            return 0xFFFF00FFu;
+        }
+    }
+
+    FastTexContext makeFastTex(const GSDrawState &state,
+                               const uint8_t *vram,
+                               const std::array<uint16_t, 512> &clut,
+                               bool allowEightBitPredecode,
+                               uint64_t primArea,
+                               LinearTexCache &ltc,
+                               std::array<uint32_t, 256> *syncClutStorage)
+    {
+        FastTexContext tc;
+        const auto &tex = state.context.tex0;
+        const uint64_t clamp = state.context.clamp;
+        tc.vram = vram;
+        tc.rawClut = &clut;
+        tc.tbp0 = tex.tbp0;
+        tc.tbw = tex.tbw;
+        tc.psm = tex.psm;
+        tc.cpsm = tex.cpsm;
+        tc.csm = tex.csm;
+        tc.csa = tex.csa;
+        tc.texW = state.textureWidth;
+        tc.texH = state.textureHeight;
+        tc.wrapU = static_cast<uint8_t>(clamp & 0x3u);
+        tc.wrapV = static_cast<uint8_t>((clamp >> 2) & 0x3u);
+        tc.minU = static_cast<uint16_t>((clamp >> 4) & 0x3FFu);
+        tc.maxU = static_cast<uint16_t>((clamp >> 14) & 0x3FFu);
+        tc.minV = static_cast<uint16_t>((clamp >> 24) & 0x3FFu);
+        tc.maxV = static_cast<uint16_t>((clamp >> 34) & 0x3FFu);
+        tc.texa = state.texa;
+        tc.is16Bit = (tex.psm == GS_PSM_CT16 || tex.psm == GS_PSM_CT16S || tex.psm == GS_PSM_Z16 || tex.psm == GS_PSM_Z16S);
+        const bool fourBit = isFourBitIndexedPsm(tex.psm);
+        const bool eightBit = isEightBitIndexedPsm(tex.psm);
+        tc.isIndexed = fourBit || eightBit;
+        tc.linearOwner = ltc.acquire(vram, tex, state.texa, tc.texW, tc.texH, tc.isIndexed, clut, primArea);
+        tc.linearPixels = tc.linearOwner ? tc.linearOwner->data() : nullptr;
+        if (!tc.linearPixels && tc.isIndexed && syncClutStorage && (fourBit || allowEightBitPredecode))
+        {
+            tc.clutPredecoded = true;
+            const uint32_t count = fourBit ? 16u : 256u;
+            for (uint32_t ci = 0u; ci < count; ++ci)
+                (*syncClutStorage)[ci] = decodeClutEntry(clut, state.texa, static_cast<uint8_t>(ci), tex.cpsm, tex.csm, tex.csa, tex.psm);
+            tc.predecodedClut = syncClutStorage->data();
+        }
+        return tc;
+    }
+
+    struct SpriteExec
+    {
+        FastFbContext fb{};
+        FastTexContext tc{};
+        GSTex0Reg tex{};
+        bool tme = false;
+        bool fst = false;
+        bool linearFilter = false;
+        bool solidFastClear = false;
+        bool solidWriteFb = false;
+        bool solidWriteZ = false;
+        int drawX0 = 0, drawX1 = 0, drawY0 = 0, drawY1 = 0, unclippedY0 = 0;
+        float invSpriteH = 1.0f, v0f = 0.0f, dv = 0.0f, uRowStart = 0.0f, duDx = 0.0f;
+        u32 z1 = 0u, clearPixel = 0u;
+        uint8_t r = 0u, g = 0u, b = 0u, a = 0u, fog = 0u;
+    };
+
+    struct TriExec
+    {
+        FastFbContext fb{};
+        FastTexContext tc{};
+        GSTex0Reg tex{};
+        GSVertex v0{}, v1{}, v2{};
+        bool tme = false;
+        bool fst = false;
+        bool linearFilter = false;
+        bool iip = false;
+        bool constZ = false;
+        int minX = 0, maxX = 0, minY = 0, maxY = 0;
+        uint32_t constZVal = 0u;
+        double dz10 = 0.0, dz20 = 0.0;
+        double dw0dx = 0.0, dw1dx = 0.0, dw2dx = 0.0;
+        double dw0dy = 0.0, dw1dy = 0.0;
+        double w0AtMin = 0.0, w1AtMin = 0.0;
+    };
+
+    void rasterizeSpriteRange(const SpriteExec &s, int yStart, int yEnd)
+    {
+        const int ys = std::max(s.drawY0, yStart);
+        const int ye = std::min(s.drawY1, yEnd);
+        if (ys > ye)
+            return;
+
+        if (s.tme)
+        {
+            for (int y = ys; y <= ye; ++y)
+            {
+                const float ty = static_cast<float>(y - s.unclippedY0) * s.invSpriteH;
+                float rowVf = s.v0f + s.dv * ty;
+                if (s.fst)
+                {
+                    const int fixedV = clampInt(static_cast<int>((rowVf * 16.0f) + 0.5f), 0, 0xFFFF);
+                    rowVf = static_cast<float>(fixedV) * (1.0f / 16.0f);
+                }
+
+                float texUf = s.uRowStart;
+                if (!s.linearFilter)
+                {
+                    const int sv = wrapTextureCoordinate(static_cast<int>(rowVf), s.tc.texH, s.tc.wrapV, s.tc.minV, s.tc.maxV);
+                    for (int x = s.drawX0; x <= s.drawX1; ++x, texUf += s.duDx)
+                    {
+                        if (!s.fb.checkEarlyZ(x, y, s.z1))
+                            continue;
+                        float sampleU = texUf;
+                        if (s.fst)
+                        {
+                            const int fixedU = clampInt(static_cast<int>((sampleU * 16.0f) + 0.5f), 0, 0xFFFF);
+                            sampleU = static_cast<float>(fixedU) * (1.0f / 16.0f);
+                        }
+                        const int su = wrapTextureCoordinate(static_cast<int>(sampleU), s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
+                        const uint32_t texel = s.tc.sampleWrapped(su, sv);
+                        const TextureCombineResult color = combineTexture(s.tex, s.r, s.g, s.b, s.a,
+                                                                          static_cast<uint8_t>(texel & 0xFFu),
+                                                                          static_cast<uint8_t>((texel >> 8) & 0xFFu),
+                                                                          static_cast<uint8_t>((texel >> 16) & 0xFFu),
+                                                                          static_cast<uint8_t>((texel >> 24) & 0xFFu));
+                        s.fb.writePixelAfterZ(x, y, s.z1, color.r, color.g, color.b, color.a, s.fog);
+                    }
+                }
+                else
+                {
+                    const float sampleVf = rowVf - 0.5f;
+                    const int tv0 = static_cast<int>(std::floor(sampleVf));
+                    const uint32_t ify = static_cast<uint32_t>((sampleVf - static_cast<float>(tv0)) * 256.0f + 0.5f);
+                    const int wv0 = wrapTextureCoordinate(tv0, s.tc.texH, s.tc.wrapV, s.tc.minV, s.tc.maxV);
+                    const int wv1 = wrapTextureCoordinate(tv0 + 1, s.tc.texH, s.tc.wrapV, s.tc.minV, s.tc.maxV);
+                    const int cy0 = std::clamp(wv0, 0, s.tc.texH - 1);
+                    const int cy1 = std::clamp(wv1, 0, s.tc.texH - 1);
+                    const uint32_t *linRow0 = s.tc.linearPixels ? (s.tc.linearPixels + static_cast<size_t>(cy0) * static_cast<size_t>(s.tc.texW)) : nullptr;
+                    const uint32_t *linRow1 = s.tc.linearPixels ? (s.tc.linearPixels + static_cast<size_t>(cy1) * static_cast<size_t>(s.tc.texW)) : nullptr;
+
+                    for (int x = s.drawX0; x <= s.drawX1; ++x, texUf += s.duDx)
+                    {
+                        if (!s.fb.checkEarlyZ(x, y, s.z1))
+                            continue;
+                        float sampleUf = texUf;
+                        if (s.fst)
+                        {
+                            const int fixedU = clampInt(static_cast<int>((sampleUf * 16.0f) + 0.5f), 0, 0xFFFF);
+                            sampleUf = static_cast<float>(fixedU) * (1.0f / 16.0f);
+                        }
+                        const float suBase = sampleUf - 0.5f;
+                        const int tu0 = static_cast<int>(std::floor(suBase));
+                        const uint32_t ifx = static_cast<uint32_t>((suBase - static_cast<float>(tu0)) * 256.0f + 0.5f);
+                        const int wu0 = wrapTextureCoordinate(tu0, s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
+                        const int wu1 = wrapTextureCoordinate(tu0 + 1, s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
+                        const int cx0 = linRow0 ? std::clamp(wu0, 0, s.tc.texW - 1) : wu0;
+                        const int cx1 = linRow0 ? std::clamp(wu1, 0, s.tc.texW - 1) : wu1;
+                        const uint32_t c00 = linRow0 ? linRow0[cx0] : s.tc.sampleWrapped(wu0, wv0);
+                        const uint32_t c10 = linRow0 ? linRow0[cx1] : s.tc.sampleWrapped(wu1, wv0);
+                        const uint32_t c01 = linRow1 ? linRow1[cx0] : s.tc.sampleWrapped(wu0, wv1);
+                        const uint32_t c11 = linRow1 ? linRow1[cx1] : s.tc.sampleWrapped(wu1, wv1);
+                        const uint32_t texel = bilinearLerp8888(c00, c10, c01, c11, ifx, ify);
+                        const TextureCombineResult color = combineTexture(s.tex, s.r, s.g, s.b, s.a,
+                                                                          static_cast<uint8_t>(texel & 0xFFu),
+                                                                          static_cast<uint8_t>((texel >> 8) & 0xFFu),
+                                                                          static_cast<uint8_t>((texel >> 16) & 0xFFu),
+                                                                          static_cast<uint8_t>((texel >> 24) & 0xFFu));
+                        s.fb.writePixelAfterZ(x, y, s.z1, color.r, color.g, color.b, color.a, s.fog);
+                    }
+                }
+            }
+        }
+        else if (s.solidFastClear)
+        {
+            for (int y = ys; y <= ye; ++y)
+            {
+                for (int x = s.drawX0; x <= s.drawX1; ++x)
+                {
+                    if (s.solidWriteFb)
+                        writeVramFast(s.fb.fpsm, s.fb.vram, s.fb.fbp, s.fb.fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y), s.clearPixel);
+                    if (s.solidWriteZ)
+                        writeVramFast(s.fb.zpsm, s.fb.vram, s.fb.zbp, s.fb.fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y), s.z1);
+                }
+            }
+        }
+        else
+        {
+            for (int y = ys; y <= ye; ++y)
+                for (int x = s.drawX0; x <= s.drawX1; ++x)
+                    if (s.fb.checkEarlyZ(x, y, s.z1))
+                        s.fb.writePixelAfterZ(x, y, s.z1, s.r, s.g, s.b, s.a, s.fog);
+        }
+    }
+
+    void rasterizeTriangleBand(const TriExec &t, int bandY0, int bandY1)
+    {
+        const int yStart = std::max(t.minY, bandY0);
+        const int yEnd = std::min(t.maxY, bandY1);
+        if (yStart > yEnd)
+            return;
+
+        constexpr double kEdgeEpsilon = 1.0e-4;
+        constexpr double kBoundEps = 2.0 * kEdgeEpsilon;
+        const int spanW = t.maxX - t.minX;
+        double w0Row = t.w0AtMin + static_cast<double>(yStart - t.minY) * t.dw0dy;
+        double w1Row = t.w1AtMin + static_cast<double>(yStart - t.minY) * t.dw1dy;
+
+        for (int y = yStart; y <= yEnd; ++y, w0Row += t.dw0dy, w1Row += t.dw1dy)
+        {
+            const double w2Row = 1.0 - w0Row - w1Row;
+            int kMin = 0;
+            int kMax = spanW;
+            auto clipEdge = [&](double a, double d)
+            {
+                if (d > 1.0e-12)
+                    kMin = std::max(kMin, static_cast<int>(std::floor((-kBoundEps - a) / d)));
+                else if (d < -1.0e-12)
+                    kMax = std::min(kMax, static_cast<int>(std::ceil((-kBoundEps - a) / d)));
+                else if (a < -kBoundEps)
+                    kMin = kMax + 1;
+            };
+            clipEdge(w0Row, t.dw0dx);
+            clipEdge(w1Row, t.dw1dx);
+            clipEdge(w2Row, t.dw2dx);
+            if (kMin > kMax)
+                continue;
+
+            double w0 = w0Row + static_cast<double>(kMin) * t.dw0dx;
+            double w1 = w1Row + static_cast<double>(kMin) * t.dw1dx;
+            const int xStart = t.minX + kMin;
+            const int xEnd = t.minX + kMax;
+            for (int x = xStart; x <= xEnd; ++x, w0 += t.dw0dx, w1 += t.dw1dx)
+            {
+                const double w2 = 1.0 - w0 - w1;
+                if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
+                    continue;
+
+                const uint32_t z = t.constZ ? t.constZVal : static_cast<uint32_t>(t.v0.z + t.dz10 * w1 + t.dz20 * w2 + 0.5);
+                if (!t.fb.checkEarlyZ(x, y, z))
+                    continue;
+
+                const float fw0 = static_cast<float>(w0);
+                const float fw1 = static_cast<float>(w1);
+                const float fw2 = static_cast<float>(w2);
+
+                uint8_t r, g, b, a;
+                if (t.iip)
+                {
+                    r = clampU8(static_cast<int>(t.v0.r * fw0 + t.v1.r * fw1 + t.v2.r * fw2));
+                    g = clampU8(static_cast<int>(t.v0.g * fw0 + t.v1.g * fw1 + t.v2.g * fw2));
+                    b = clampU8(static_cast<int>(t.v0.b * fw0 + t.v1.b * fw1 + t.v2.b * fw2));
+                    a = clampU8(static_cast<int>(t.v0.a * fw0 + t.v1.a * fw1 + t.v2.a * fw2));
+                }
+                else
+                {
+                    r = t.v2.r;
+                    g = t.v2.g;
+                    b = t.v2.b;
+                    a = t.v2.a;
+                }
+
+                if (t.tme)
+                {
+                    float texUf, texVf;
+                    if (t.fst)
+                    {
+                        const uint16_t iu = static_cast<uint16_t>(std::clamp(t.v0.u * fw0 + t.v1.u * fw1 + t.v2.u * fw2, 0.0f, 65535.0f));
+                        const uint16_t iv = static_cast<uint16_t>(std::clamp(t.v0.v * fw0 + t.v1.v * fw1 + t.v2.v * fw2, 0.0f, 65535.0f));
+                        texUf = static_cast<float>(iu) * (1.0f / 16.0f);
+                        texVf = static_cast<float>(iv) * (1.0f / 16.0f);
+                    }
+                    else
+                    {
+                        const float is = t.v0.s * fw0 + t.v1.s * fw1 + t.v2.s * fw2;
+                        const float it = t.v0.t * fw0 + t.v1.t * fw1 + t.v2.t * fw2;
+                        const float iq = t.v0.q * fw0 + t.v1.q * fw1 + t.v2.q * fw2;
+                        const float invQ = 1.0f / fabsQ(iq);
+                        texUf = is * invQ * static_cast<float>(t.tc.texW);
+                        texVf = it * invQ * static_cast<float>(t.tc.texH);
+                    }
+
+                    const uint32_t texel = t.linearFilter
+                                               ? t.tc.sampleBilinear(texUf, texVf)
+                                               : t.tc.samplePoint(static_cast<int>(texUf), static_cast<int>(texVf));
+
+                    const TextureCombineResult color = combineTexture(t.tex, r, g, b, a,
+                                                                      static_cast<uint8_t>(texel & 0xFFu),
+                                                                      static_cast<uint8_t>((texel >> 8) & 0xFFu),
+                                                                      static_cast<uint8_t>((texel >> 16) & 0xFFu),
+                                                                      static_cast<uint8_t>((texel >> 24) & 0xFFu));
+                    r = color.r;
+                    g = color.g;
+                    b = color.b;
+                    a = color.a;
+                }
+
+                const uint8_t fog = t.fb.fge ? clampU8(static_cast<int>(t.v0.fog * fw0 + t.v1.fog * fw1 + t.v2.fog * fw2)) : 0u;
+                t.fb.writePixelAfterZ(x, y, z, r, g, b, a, fog);
+            }
+        }
+    }
+
+    class BandBatcher
+    {
+    public:
+        static constexpr int kNumBands = 8;
+
+        struct QueuedCmd
+        {
+            bool isSprite = false;
+            SpriteExec spr{};
+            TriExec tri{};
+        };
+
+        void reset()
+        {
+            cmds.clear();
+            for (auto &bin : bandBins)
+                bin.clear();
+            dirtyPages.w.fill(0ull);
+            clutSnapshots.clear();
+            clutTables.clear();
+            clutTableKeys.clear();
+            clutDirty = true;
+            lastClutSnapIdx = 0u;
+            hasTarget = false;
+            batchHasZ = false;
+        }
+
+        void flushIfTargetChanged(const FastFbContext &fb, LinearTexCache &ltc)
+        {
+            if (cmds.empty() || !hasTarget)
+                return;
+            const bool usesZ = (fb.ztestMethod != 1u) || fb.zwriteAllowed;
+            if (fb.fbp != batchFbp || fb.fbw != batchFbw || fb.fpsm != batchFpsm ||
+                (usesZ && batchHasZ && (fb.zbp != batchZbp || fb.zpsm != batchZpsm)))
+            {
+                flush(ltc);
+            }
+        }
+
+        void recordTarget(const FastFbContext &fb)
+        {
+            const bool usesZ = (fb.ztestMethod != 1u) || fb.zwriteAllowed;
+            if (!hasTarget)
+            {
+                hasTarget = true;
+                batchFbp = fb.fbp;
+                batchFbw = fb.fbw;
+                batchFpsm = fb.fpsm;
+                batchHasZ = usesZ;
+                batchZbp = fb.zbp;
+                batchZpsm = fb.zpsm;
+            }
+            else if (usesZ && !batchHasZ)
+            {
+                batchHasZ = true;
+                batchZbp = fb.zbp;
+                batchZpsm = fb.zpsm;
+            }
+        }
+
+        void onClutChanged()
+        {
+            clutDirty = true;
+        }
+
+        bool empty() const
+        {
+            return cmds.empty();
+        }
+
+        void bindClut(FastTexContext &tc,
+                      const GSTex0Reg &tex,
+                      const GSTexaReg &texa,
+                      const std::array<uint16_t, 512> &clut,
+                      bool allowEightBitPredecode)
+        {
+            if (tc.linearPixels || !tc.isIndexed)
+                return;
+            if (clutSnapshots.empty() || clutDirty)
+            {
+                clutSnapshots.push_back(clut);
+                lastClutSnapIdx = static_cast<uint32_t>(clutSnapshots.size() - 1u);
+                clutDirty = false;
+            }
+            tc.rawClut = &clutSnapshots[lastClutSnapIdx];
+            const bool fourBit = isFourBitIndexedPsm(tex.psm);
+            if (!(fourBit || allowEightBitPredecode))
+                return;
+
+            const uint64_t tkey = (static_cast<uint64_t>(lastClutSnapIdx) << 32) |
+                                  (static_cast<uint64_t>(tex.cpsm) << 24) |
+                                  (static_cast<uint64_t>(tex.csm) << 23) |
+                                  (static_cast<uint64_t>(fourBit ? 1u : 0u) << 22) |
+                                  (static_cast<uint64_t>(tex.csa) << 16) |
+                                  (static_cast<uint64_t>(texa.ta0)) |
+                                  (static_cast<uint64_t>(texa.aem & 1u) << 8);
+            auto it = clutTableKeys.find(tkey);
+            if (it != clutTableKeys.end())
+            {
+                tc.predecodedClut = clutTables[it->second].data();
+                tc.clutPredecoded = true;
+                return;
+            }
+            clutTables.emplace_back();
+            auto &tbl = clutTables.back();
+            const uint32_t count = fourBit ? 16u : 256u;
+            for (uint32_t ci = 0u; ci < count; ++ci)
+                tbl[ci] = decodeClutEntry(*tc.rawClut, texa, static_cast<uint8_t>(ci), tex.cpsm, tex.csm, tex.csa, tex.psm);
+            const size_t idx = clutTables.size() - 1u;
+            clutTableKeys.emplace(tkey, idx);
+            tc.predecodedClut = tbl.data();
+            tc.clutPredecoded = true;
+        }
+
+        static PageMask512 makeDstMask(const FastFbContext &fb, int x0, int y0, int x1, int y1)
+        {
+            PageMask512 m = PageMask512::fromRect(fb.fpsm, fb.fbp, fb.fbw,
+                                                  static_cast<uint32_t>(x0), static_cast<uint32_t>(y0),
+                                                  static_cast<uint32_t>(x1), static_cast<uint32_t>(y1));
+            if (fb.zwriteAllowed)
+                m.merge(PageMask512::fromRect(fb.zpsm, fb.zbp, fb.fbw,
+                                              static_cast<uint32_t>(x0), static_cast<uint32_t>(y0),
+                                              static_cast<uint32_t>(x1), static_cast<uint32_t>(y1)));
+            return m;
+        }
+
+        void pushSprite(const SpriteExec &s, const PageMask512 &dstMask, LinearTexCache &ltc)
+        {
+            flushIfTargetChanged(s.fb, ltc);
+            recordTarget(s.fb);
+            const uint32_t idx = static_cast<uint32_t>(cmds.size());
+            QueuedCmd cmd;
+            cmd.isSprite = true;
+            cmd.spr = s;
+            cmds.push_back(std::move(cmd));
+            dirtyPages.merge(dstMask);
+            const int b0 = clampInt(s.drawY0 >> 6, 0, kNumBands - 1);
+            const int b1 = clampInt(s.drawY1 >> 6, 0, kNumBands - 1);
+            for (int b = b0; b <= b1; ++b)
+                bandBins[b].push_back(idx);
+            if (cmds.size() >= 4096u)
+                flush(ltc);
+        }
+
+        void pushTri(const TriExec &t, const PageMask512 &dstMask, LinearTexCache &ltc)
+        {
+            flushIfTargetChanged(t.fb, ltc);
+            recordTarget(t.fb);
+            const uint32_t idx = static_cast<uint32_t>(cmds.size());
+            QueuedCmd cmd;
+            cmd.isSprite = false;
+            cmd.tri = t;
+            cmds.push_back(std::move(cmd));
+            dirtyPages.merge(dstMask);
+            const int b0 = clampInt(t.minY >> 6, 0, kNumBands - 1);
+            const int b1 = clampInt(t.maxY >> 6, 0, kNumBands - 1);
+            for (int b = b0; b <= b1; ++b)
+                bandBins[b].push_back(idx);
+            if (cmds.size() >= 4096u)
+                flush(ltc);
+        }
+
+        static void runBandWorker(const void *raw, int bandId)
+        {
+            const BandBatcher *self = static_cast<const BandBatcher *>(raw);
+            const int bandY0 = bandId * 64;
+            const int bandY1 = (bandId == kNumBands - 1) ? 4095 : (bandY0 + 63);
+            const auto &bin = self->bandBins[bandId];
+            for (const uint32_t idx : bin)
+            {
+                const QueuedCmd &c = self->cmds[idx];
+                if (c.isSprite)
+                    rasterizeSpriteRange(c.spr, bandY0, bandY1);
+                else
+                    rasterizeTriangleBand(c.tri, bandY0, bandY1);
+            }
+        }
+
+        void flush(LinearTexCache &ltc)
+        {
+            if (cmds.empty())
+                return;
+            g_perfStats.bbFlushes.fetch_add(1u, std::memory_order_relaxed);
+            g_perfStats.bbCmds.fetch_add(cmds.size(), std::memory_order_relaxed);
+            spriteWorkerPool().runBands(kNumBands, runBandWorker, this);
+            ltc.invalidateMask(dirtyPages);
+            reset();
+        }
+
+        std::vector<QueuedCmd> cmds;
+        std::array<std::vector<uint32_t>, kNumBands> bandBins;
+        PageMask512 dirtyPages{};
+        std::deque<std::array<uint16_t, 512>> clutSnapshots;
+        std::deque<std::array<uint32_t, 256>> clutTables;
+        std::unordered_map<uint64_t, size_t> clutTableKeys;
+        bool clutDirty = true;
+        uint32_t lastClutSnapIdx = 0u;
+        bool hasTarget = false;
+        bool batchHasZ = false;
+        uint32_t batchFbp = 0u, batchFbw = 0u, batchFpsm = 0u;
+        uint32_t batchZbp = 0u, batchZpsm = 0u;
+    };
+
+    BandBatcher &bandBatcherFor(const void *owner)
+    {
+        static std::atomic<const void *> s_primaryOwner{nullptr};
+        static BandBatcher s_primaryBatcher;
+        const void *primary = s_primaryOwner.load(std::memory_order_acquire);
+        if (primary == owner)
+            return s_primaryBatcher;
+
+        static std::mutex s_mapMutex;
+        static std::unordered_map<const void *, BandBatcher> s_others;
+        std::lock_guard<std::mutex> lock(s_mapMutex);
+        if (s_primaryOwner.load(std::memory_order_relaxed) == nullptr)
+        {
+            s_primaryOwner.store(owner, std::memory_order_release);
+            return s_primaryBatcher;
+        }
+        if (s_primaryOwner.load(std::memory_order_relaxed) == owner)
+            return s_primaryBatcher;
+        return s_others[owner];
+    }
+
+    void bandBatcherReset(const void *owner)
+    {
+        bandBatcherFor(owner).reset();
+    }
+
+    void bandBatcherOnClutChanged(const void *owner)
+    {
+        bandBatcherFor(owner).onClutChanged();
+    }
+
+    void bandBatcherFlush(const void *owner, LinearTexCache &ltc)
+    {
+        bandBatcherFor(owner).flush(ltc);
+    }
+
+    // Conservative page mask of the texels a primitive can sample, given its UV range.
+    // Falls back to the full texture when wrap/region modes make the range non-trivial.
+    PageMask512 texSampleMask(const GSTex0Reg &tex, uint64_t clamp, int texW, int texH,
+                              float uMin, float uMax, float vMin, float vMax)
+    {
+        const int tw = std::max(1, texW);
+        const int th = std::max(1, texH);
+        auto axis = [](uint32_t mode, uint32_t rmin, uint32_t rmax, float lo, float hi, int size, uint32_t &outLo, uint32_t &outHi)
+        {
+            const uint32_t last = static_cast<uint32_t>(size - 1);
+            outLo = 0u;
+            outHi = last;
+            if (mode == 3u)
+            {
+                // REGION_REPEAT: coord = (c & rmin) | rmax  ->  always within [rmax, rmin | rmax].
+                outLo = std::min(rmax, last);
+                outHi = std::min(rmin | rmax, last);
+                return;
+            }
+            if (!(lo == lo) || !(hi == hi))
+                return;
+            const float flo = std::floor(lo) - 1.0f;
+            const float fhi = std::ceil(hi) + 1.0f;
+            if (mode == 0u && (flo < 0.0f || fhi > static_cast<float>(last)))
+                return;
+            float bLo = 0.0f, bHi = static_cast<float>(last);
+            if (mode == 2u)
+            {
+                bLo = static_cast<float>(std::min(rmin, last));
+                bHi = static_cast<float>(std::min(std::max(rmin, rmax), last));
+            }
+            outLo = static_cast<uint32_t>(std::clamp(flo, bLo, bHi));
+            outHi = static_cast<uint32_t>(std::clamp(fhi, bLo, bHi));
+        };
+        uint32_t ux0, ux1, vy0, vy1;
+        axis(static_cast<uint32_t>(clamp & 0x3u),
+             static_cast<uint32_t>((clamp >> 4) & 0x3FFu), static_cast<uint32_t>((clamp >> 14) & 0x3FFu),
+             uMin, uMax, tw, ux0, ux1);
+        axis(static_cast<uint32_t>((clamp >> 2) & 0x3u),
+             static_cast<uint32_t>((clamp >> 24) & 0x3FFu), static_cast<uint32_t>((clamp >> 34) & 0x3FFu),
+             vMin, vMax, th, vy0, vy1);
+        return PageMask512::fromRect(tex.psm, tex.tbp0, tex.tbw, ux0, vy0, ux1, vy1);
+    }
+} // namespace
+
 void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
 {
+    if (!m_vram)
+        return;
+
     const GSDrawState &state = batch.state;
     const GSVertex &v0 = batch.vertices[0];
     const GSVertex &v1 = batch.vertices[1];
     const auto &ctx = state.context;
 
-    int ofx = ctx.xyoffset.ofx >> 4;
-    int ofy = ctx.xyoffset.ofy >> 4;
+    const int ofx = ctx.xyoffset.ofx >> 4;
+    const int ofy = ctx.xyoffset.ofy >> 4;
 
     int x0 = static_cast<int>(v0.x) - ofx;
     int y0 = static_cast<int>(v0.y) - ofy;
     int x1 = static_cast<int>(v1.x) - ofx;
     int y1 = static_cast<int>(v1.y) - ofy;
-    u32 z1 = static_cast<u32>(v1.z);
+    const u32 z1 = static_cast<u32>(v1.z);
 
     if (x0 > x1)
         std::swap(x0, x1);
@@ -1204,9 +3267,12 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
     const int unclippedX1 = unclippedX0 + spanX - 1;
     const int unclippedY1 = unclippedY0 + spanY - 1;
 
-    // If the sprite rectangle is fully outside scissor, nothing should render.
     if (unclippedX1 < ctx.scissor.x0 || unclippedX0 > ctx.scissor.x1 ||
         unclippedY1 < ctx.scissor.y0 || unclippedY0 > ctx.scissor.y1)
+        return;
+
+    const FastFbContext fb = makeFastFb(state, m_vram);
+    if (fb.ztestMethod == 0u)
         return;
 
     const int drawX0 = clampInt(unclippedX0, ctx.scissor.x0, ctx.scissor.x1);
@@ -1214,201 +3280,385 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
     const int drawX1 = clampInt(unclippedX1, ctx.scissor.x0, ctx.scissor.x1);
     const int drawY1 = clampInt(unclippedY1, ctx.scissor.y0, ctx.scissor.y1);
 
-    const uint64_t alphaReg = ctx.alpha;
-    const uint8_t alphaMode = static_cast<uint8_t>(alphaReg & 0xFFu);
-    const uint8_t alphaFix = static_cast<uint8_t>((alphaReg >> 32) & 0xFFu);
+    const int drawW = drawX1 - drawX0 + 1;
+    const int drawH = drawY1 - drawY0 + 1;
+    const uint64_t areaPx = static_cast<uint64_t>(drawW) * static_cast<uint64_t>(drawH);
+    g_perfStats.sprPx.fetch_add(areaPx, std::memory_order_relaxed);
+    if (!state.prim.tme)
+        g_perfStats.sprSolidPx.fetch_add(areaPx, std::memory_order_relaxed);
+    else if (state.linearFilter)
+        g_perfStats.sprLinPx.fetch_add(areaPx, std::memory_order_relaxed);
 
-    uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
+    const uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
+    LinearTexCache &ltc = linearTexCacheFor(this);
+    BandBatcher &batcher = bandBatcherFor(this);
+    batcher.flushIfTargetChanged(fb, ltc);
 
-    if (state.prim.tme)
+    const PageMask512 dstMask = BandBatcher::makeDstMask(fb, drawX0, drawY0, drawX1, drawY1);
+    const bool pixelAtomicFb = fb.is32BitFb || fb.is24BitFb || fb.is16BitFb;
+    const bool zNonOverlapping = !fb.zwriteAllowed || (fb.fbp != fb.zbp);
+    bool canBatch = pixelAtomicFb && zNonOverlapping;
+    if (!pixelAtomicFb)
+        g_perfStats.bbNoAtomic.fetch_add(1u, std::memory_order_relaxed);
+    else if (!zNonOverlapping)
+        g_perfStats.bbZOverlap.fetch_add(1u, std::memory_order_relaxed);
+
+    SpriteExec s{};
+    s.fb = fb;
+    s.tex = ctx.tex0;
+    s.tme = state.prim.tme;
+    s.fst = state.prim.fst;
+    s.linearFilter = state.linearFilter;
+    s.drawX0 = drawX0;
+    s.drawX1 = drawX1;
+    s.drawY0 = drawY0;
+    s.drawY1 = drawY1;
+    s.unclippedY0 = unclippedY0;
+    s.z1 = z1;
+    s.r = r;
+    s.g = g;
+    s.b = b;
+    s.a = a;
+    s.fog = v1.fog;
+
+    std::array<uint32_t, 256> syncClut{};
+    if (s.tme)
     {
-        const auto &tex = ctx.tex0;
-        const int texW = state.textureWidth;
-        const int texH = state.textureHeight;
-
         float u0f, v0f, u1f, v1f;
-        if (state.prim.fst)
+        if (s.fst)
         {
-            u0f = static_cast<float>(v0.u >> 4);
-            v0f = static_cast<float>(v0.v >> 4);
-            u1f = static_cast<float>(v1.u >> 4);
-            v1f = static_cast<float>(v1.v >> 4);
+            u0f = static_cast<float>(v0.u) / 16.0f;
+            v0f = static_cast<float>(v0.v) / 16.0f;
+            u1f = static_cast<float>(v1.u) / 16.0f;
+            v1f = static_cast<float>(v1.v) / 16.0f;
         }
         else
         {
             const float q0 = fabsQ(v0.q);
             const float q1 = fabsQ(v1.q);
-            u0f = (v0.s / q0) * static_cast<float>(texW);
-            v0f = (v0.t / q0) * static_cast<float>(texH);
-            u1f = (v1.s / q1) * static_cast<float>(texW);
-            v1f = (v1.t / q1) * static_cast<float>(texH);
+            u0f = (v0.s / q0) * static_cast<float>(state.textureWidth);
+            v0f = (v0.t / q0) * static_cast<float>(state.textureHeight);
+            u1f = (v1.s / q1) * static_cast<float>(state.textureWidth);
+            v1f = (v1.t / q1) * static_cast<float>(state.textureHeight);
         }
 
-        float spriteW = static_cast<float>(spanX);
-        float spriteH = static_cast<float>(spanY);
-        if (spriteW < 1.0f)
-            spriteW = 1.0f;
-        if (spriteH < 1.0f)
-            spriteH = 1.0f;
+        const PageMask512 texMask = texSampleMask(s.tex, ctx.clamp, state.textureWidth, state.textureHeight,
+                                                  std::min(u0f, u1f), std::max(u0f, u1f),
+                                                  std::min(v0f, v1f), std::max(v0f, v1f));
+        if (!batcher.empty() && texMask.overlaps(batcher.dirtyPages))
+            batcher.flush(ltc);
 
-        for (int y = drawY0; y <= drawY1; ++y)
+        s.tc = makeFastTex(state, m_vram, m_clut, true, areaPx, ltc, &syncClut);
+        // A linear (decoded) snapshot is immune to self-feedback; raw VRAM sampling is not.
+        if (!s.tc.linearPixels && dstMask.overlaps(texMask))
         {
-            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
-            float texVf = v0f + (v1f - v0f) * ty;
-
-            for (int x = drawX0; x <= drawX1; ++x)
+            if (canBatch)
             {
-                float tx = (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
-                float texUf = u0f + (u1f - u0f) * tx;
-                uint32_t texel = 0xFFFF00FFu;
-                if (state.prim.fst)
+                g_perfStats.bbSelf.fetch_add(1u, std::memory_order_relaxed);
+                static int s_selfLog = 0;
+                if (s_selfLog < 12)
                 {
-                    const int fixedU = static_cast<int>((texUf * 16.0f) + 0.5f);
-                    const int fixedV = static_cast<int>((texVf * 16.0f) + 0.5f);
-                    const uint16_t sampleU = static_cast<uint16_t>(clampInt(fixedU, 0, 0xFFFF));
-                    const uint16_t sampleV = static_cast<uint16_t>(clampInt(fixedV, 0, 0xFFFF));
-                    texel = SampleTexture(state, 0.0f, 0.0f, 1.0f, sampleU, sampleV);
+                    ++s_selfLog;
+                    std::cout << "[bb:self-spr] fbp=" << fb.fbp << " fpsm=0x" << std::hex << fb.fpsm << std::dec
+                              << " zbp=" << fb.zbp << " zw=" << fb.zwriteAllowed
+                              << " tbp0=" << s.tex.tbp0 << " tbw=" << static_cast<uint32_t>(s.tex.tbw)
+                              << " tpsm=0x" << std::hex << static_cast<uint32_t>(s.tex.psm) << std::dec
+                              << " tex=" << state.textureWidth << "x" << state.textureHeight
+                              << " uv=(" << u0f << "," << v0f << ")-(" << u1f << "," << v1f << ")"
+                              << " draw=(" << drawX0 << "," << drawY0 << ")-(" << drawX1 << "," << drawY1 << ")"
+                              << " clamp=0x" << std::hex << ctx.clamp << std::dec
+                              << std::endl;
                 }
-                else
-                {
-                    texel = SampleTexture(state, texUf / static_cast<float>(texW), texVf / static_cast<float>(texH), 1.0f, 0u, 0u);
-                }
-
-                uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
-                uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
-                uint8_t tb = static_cast<uint8_t>((texel >> 16) & 0xFF);
-                uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
-
-                const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
-                WritePixel(state, x, y, z1, color.r, color.g, color.b, color.a, v1.fog);
             }
+            canBatch = false;
         }
+        if (canBatch)
+        {
+            if (s.tc.predecodedClut == syncClut.data())
+            {
+                s.tc.predecodedClut = nullptr;
+                s.tc.clutPredecoded = false;
+            }
+            batcher.bindClut(s.tc, s.tex, state.texa, m_clut, true);
+        }
+        else if (!batcher.empty())
+        {
+            batcher.flush(ltc);
+        }
+
+        if (canBatch && drawW * drawH >= 8192 && drawH >= 16)
+        {
+            g_perfStats.sprParCnt.fetch_add(1u, std::memory_order_relaxed);
+            g_perfStats.sprParPx.fetch_add(areaPx, std::memory_order_relaxed);
+        }
+        else if (!canBatch)
+        {
+            g_perfStats.sprNonParOverlap.fetch_add(1u, std::memory_order_relaxed);
+        }
+        else
+        {
+            g_perfStats.sprSmallPx.fetch_add(areaPx, std::memory_order_relaxed);
+        }
+
+        const float invSpriteW = 1.0f / static_cast<float>(std::max(1, spanX));
+        s.invSpriteH = 1.0f / static_cast<float>(std::max(1, spanY));
+        s.duDx = (u1f - u0f) * invSpriteW;
+        s.v0f = v0f;
+        s.dv = v1f - v0f;
+        s.uRowStart = u0f + static_cast<float>(drawX0 - unclippedX0) * s.duDx;
     }
     else
     {
-        for (int y = drawY0; y <= drawY1; ++y)
-            for (int x = drawX0; x <= drawX1; ++x)
-                WritePixel(state, x, y, z1, r, g, b, a, v1.fog);
+        const PixelWriteMask constMask = classifyAlphaTest(ctx.test, a, static_cast<uint8_t>(fb.fpsm));
+        if (!fb.fge && !constMask.writesAnything())
+            return;
+        if (!canBatch && !batcher.empty())
+            batcher.flush(ltc);
+
+        const bool preserveDestAlpha = constMask.writeRgb && !constMask.writeAlpha && fb.is32BitFb;
+        s.solidFastClear = !fb.fge && fb.ztestMethod == 1u && !fb.dateEnabled && !fb.abe &&
+                           fb.fbmsk == 0u && !preserveDestAlpha;
+        s.solidWriteFb = constMask.writesFramebuffer();
+        s.solidWriteZ = constMask.writeDepth && fb.zwriteAllowed;
+        const uint8_t outA = (constMask.writeAlpha && fb.fbaSet) ? static_cast<uint8_t>(a | 0x80u) : a;
+        uint32_t clearPixel = pack32(r, g, b, outA);
+        if (fb.is16BitFb)
+            clearPixel = Rgba8888ToRgba5551(clearPixel);
+        s.clearPixel = clearPixel;
+
+        if (canBatch && drawW * drawH >= 8192 && drawH >= 16)
+        {
+            g_perfStats.sprParCnt.fetch_add(1u, std::memory_order_relaxed);
+            g_perfStats.sprParPx.fetch_add(areaPx, std::memory_order_relaxed);
+        }
+        else if (!canBatch)
+        {
+            g_perfStats.sprNonParOverlap.fetch_add(1u, std::memory_order_relaxed);
+        }
+        else
+        {
+            g_perfStats.sprSmallPx.fetch_add(areaPx, std::memory_order_relaxed);
+        }
+    }
+
+    if (canBatch)
+    {
+        batcher.pushSprite(s, dstMask, ltc);
+    }
+    else
+    {
+        g_perfStats.gsPhase.store(2, std::memory_order_relaxed);
+        rasterizeSpriteRange(s, drawY0, drawY1);
+        g_perfStats.gsPhase.store(3, std::memory_order_relaxed);
+        ltc.invalidateMask(dstMask);
     }
 }
 
 void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
 {
+    if (!m_vram)
+        return;
+
     const GSDrawState &state = batch.state;
     const GSVertex &v0 = batch.vertices[0];
     const GSVertex &v1 = batch.vertices[1];
     const GSVertex &v2 = batch.vertices[2];
     const auto &ctx = state.context;
 
-    int ofx = ctx.xyoffset.ofx >> 4;
-    int ofy = ctx.xyoffset.ofy >> 4;
+    const int ofx = ctx.xyoffset.ofx >> 4;
+    const int ofy = ctx.xyoffset.ofy >> 4;
 
-    float fx0 = v0.x - static_cast<float>(ofx);
-    float fy0 = v0.y - static_cast<float>(ofy);
-    float fx1 = v1.x - static_cast<float>(ofx);
-    float fy1 = v1.y - static_cast<float>(ofy);
-    float fx2 = v2.x - static_cast<float>(ofx);
-    float fy2 = v2.y - static_cast<float>(ofy);
+    const double fx0 = static_cast<double>(v0.x) - static_cast<double>(ofx);
+    const double fy0 = static_cast<double>(v0.y) - static_cast<double>(ofy);
+    const double fx1 = static_cast<double>(v1.x) - static_cast<double>(ofx);
+    const double fy1 = static_cast<double>(v1.y) - static_cast<double>(ofy);
+    const double fx2 = static_cast<double>(v2.x) - static_cast<double>(ofx);
+    const double fy2 = static_cast<double>(v2.y) - static_cast<double>(ofy);
+
+    const bool trDiag = (g_perfStats.traceMenuState.load(std::memory_order_relaxed) == 1 && ctx.frame.fbp == 0u);
+    if (trDiag)
+    {
+        g_perfStats.trTotal.fetch_add(1u, std::memory_order_relaxed);
+        if (v0.z == 0.0 && v1.z == 0.0 && v2.z == 0.0)
+            g_perfStats.trZeroZ.fetch_add(1u, std::memory_order_relaxed);
+        if (std::fabs(fx0) > 2048.0 || std::fabs(fy0) > 2048.0 ||
+            std::fabs(fx1) > 2048.0 || std::fabs(fy1) > 2048.0 ||
+            std::fabs(fx2) > 2048.0 || std::fabs(fy2) > 2048.0)
+            g_perfStats.trHugeCoord.fetch_add(1u, std::memory_order_relaxed);
+    }
 
     int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
     int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
     int minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2})));
     int maxY = static_cast<int>(std::ceil(std::max({fy0, fy1, fy2})));
 
-    minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
-    maxX = clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
-    minY = clampInt(minY, ctx.scissor.y0, ctx.scissor.y1);
-    maxY = clampInt(maxY, ctx.scissor.y0, ctx.scissor.y1);
-
-    float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
-
-    if (std::fabs(denom) < 0.001f)
-        return;
-
-    const float winding = (denom < 0.0f) ? -1.0f : 1.0f;
-    const float invAbsDenom = 1.0f / std::fabs(denom);
-    constexpr float kEdgeEpsilon = 1.0e-4f;
-
-    for (int y = minY; y <= maxY; ++y)
+    minX = std::max(minX, static_cast<int>(ctx.scissor.x0));
+    maxX = std::min(maxX, static_cast<int>(ctx.scissor.x1));
+    minY = std::max(minY, static_cast<int>(ctx.scissor.y0));
+    maxY = std::min(maxY, static_cast<int>(ctx.scissor.y1));
+    if (minX > maxX || minY > maxY)
     {
-        float py = static_cast<float>(y) + 0.5f;
-        for (int x = minX; x <= maxX; ++x)
+        if (trDiag)
         {
-            float px = static_cast<float>(x) + 0.5f;
-
-            float w0 = (((fy1 - fy2) * (px - fx2) + (fx2 - fx1) * (py - fy2)) * winding) * invAbsDenom;
-            float w1 = (((fy2 - fy0) * (px - fx2) + (fx0 - fx2) * (py - fy2)) * winding) * invAbsDenom;
-            float w2 = 1.0f - w0 - w1;
-
-            if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
-                continue;
-
-            double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
-
-            uint8_t r, g, b, a;
-            if (state.prim.iip)
+            g_perfStats.trScisRej.fetch_add(1u, std::memory_order_relaxed);
+            if (maxX < static_cast<int>(ctx.scissor.x0)) g_perfStats.trScisL.fetch_add(1u, std::memory_order_relaxed);
+            if (minX > static_cast<int>(ctx.scissor.x1))
             {
-                r = clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
-                g = clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
-                b = clampU8(static_cast<int>(v0.b * w0 + v1.b * w1 + v2.b * w2));
-                a = clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2));
+                const uint64_t rr = g_perfStats.trScisR.fetch_add(1u, std::memory_order_relaxed);
+                if (rr < 5u)
+                    std::cout << "[scisR] v0x=" << v0.x << " ofx=" << ofx << " v0y=" << v0.y << " ofy=" << ofy
+                              << " (" << fx0 << "," << fy0 << " z=" << v0.z << ")\n";
+            }
+            if (maxY < static_cast<int>(ctx.scissor.y0)) g_perfStats.trScisT.fetch_add(1u, std::memory_order_relaxed);
+            if (minY > static_cast<int>(ctx.scissor.y1)) g_perfStats.trScisB.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return;
+    }
+
+    const double denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+    if (std::fabs(denom) < 0.001)
+    {
+        if (trDiag) g_perfStats.trDenomRej.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+
+    const FastFbContext fb = makeFastFb(state, m_vram);
+    if (fb.ztestMethod == 0u)
+    {
+        if (trDiag) g_perfStats.trZtest0.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+
+    const bool tme = state.prim.tme;
+    const int bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
+    if (trDiag && bboxArea >= 10000)
+    {
+        const uint64_t l = g_perfStats.trLarge.fetch_add(1u, std::memory_order_relaxed);
+        if (l < 25u)
+            std::cout << "[tri-large] area=" << bboxArea
+                      << " (" << fx0 << "," << fy0 << " z=" << v0.z << " a=" << (int)v0.a << ")"
+                      << " (" << fx1 << "," << fy1 << " z=" << v1.z << " a=" << (int)v1.a << ")"
+                      << " (" << fx2 << "," << fy2 << " z=" << v2.z << " a=" << (int)v2.a << ")"
+                      << " test=0x" << std::hex << ctx.test << " alpha=0x" << ctx.alpha
+                      << " tbp=" << std::dec << ctx.tex0.tbp0 << " tpsm=0x" << std::hex << (int)ctx.tex0.psm
+                      << " tfx=" << std::dec << (int)ctx.tex0.tfx << " tcc=" << (int)ctx.tex0.tcc << "\n";
+    }
+    g_perfStats.triBboxPx.fetch_add(static_cast<uint64_t>(bboxArea), std::memory_order_relaxed);
+
+    LinearTexCache &ltc = linearTexCacheFor(this);
+    BandBatcher &batcher = bandBatcherFor(this);
+    batcher.flushIfTargetChanged(fb, ltc);
+
+    const PageMask512 dstMask = BandBatcher::makeDstMask(fb, minX, minY, maxX, maxY);
+    const bool pixelAtomicFb = fb.is32BitFb || fb.is24BitFb || fb.is16BitFb;
+    const bool zNonOverlapping = !fb.zwriteAllowed || (fb.fbp != fb.zbp);
+    bool canBatch = pixelAtomicFb && zNonOverlapping;
+    if (!pixelAtomicFb)
+        g_perfStats.bbNoAtomic.fetch_add(1u, std::memory_order_relaxed);
+    else if (!zNonOverlapping)
+        g_perfStats.bbZOverlap.fetch_add(1u, std::memory_order_relaxed);
+
+    TriExec t{};
+    t.fb = fb;
+    t.tex = ctx.tex0;
+    t.v0 = v0;
+    t.v1 = v1;
+    t.v2 = v2;
+    t.tme = tme;
+    t.fst = state.prim.fst;
+    t.linearFilter = state.linearFilter;
+    t.iip = state.prim.iip;
+    t.constZ = (v0.z == v1.z && v1.z == v2.z);
+    t.minX = minX;
+    t.maxX = maxX;
+    t.minY = minY;
+    t.maxY = maxY;
+    t.constZVal = static_cast<uint32_t>(v0.z + 0.5);
+    t.dz10 = v1.z - v0.z;
+    t.dz20 = v2.z - v0.z;
+
+    const double winding = (denom < 0.0) ? -1.0 : 1.0;
+    const double scale = winding / std::fabs(denom);
+    t.dw0dx = (fy1 - fy2) * scale;
+    t.dw1dx = (fy2 - fy0) * scale;
+    t.dw2dx = -(t.dw0dx + t.dw1dx);
+    t.dw0dy = (fx2 - fx1) * scale;
+    t.dw1dy = (fx0 - fx2) * scale;
+    const double startPx = static_cast<double>(minX) + 0.5;
+    const double startPy = static_cast<double>(minY) + 0.5;
+    t.w0AtMin = ((fy1 - fy2) * (startPx - fx2) + (fx2 - fx1) * (startPy - fy2)) * scale;
+    t.w1AtMin = ((fy2 - fy0) * (startPx - fx2) + (fx0 - fx2) * (startPy - fy2)) * scale;
+
+    std::array<uint32_t, 256> syncClut{};
+    if (tme)
+    {
+        float uMin, uMax, vMin, vMax;
+        if (t.fst)
+        {
+            uMin = std::min({v0.u, v1.u, v2.u}) / 16.0f;
+            uMax = std::max({v0.u, v1.u, v2.u}) / 16.0f;
+            vMin = std::min({v0.v, v1.v, v2.v}) / 16.0f;
+            vMax = std::max({v0.v, v1.v, v2.v}) / 16.0f;
+        }
+        else
+        {
+            const bool allPos = v0.q > 0.0f && v1.q > 0.0f && v2.q > 0.0f;
+            const bool allNeg = v0.q < 0.0f && v1.q < 0.0f && v2.q < 0.0f;
+            if (allPos || allNeg)
+            {
+                const float tw = static_cast<float>(state.textureWidth);
+                const float th = static_cast<float>(state.textureHeight);
+                const float u0 = v0.s / std::fabs(v0.q) * tw, u1 = v1.s / std::fabs(v1.q) * tw, u2 = v2.s / std::fabs(v2.q) * tw;
+                const float w0 = v0.t / std::fabs(v0.q) * th, w1 = v1.t / std::fabs(v1.q) * th, w2 = v2.t / std::fabs(v2.q) * th;
+                uMin = std::min({u0, u1, u2});
+                uMax = std::max({u0, u1, u2});
+                vMin = std::min({w0, w1, w2});
+                vMax = std::max({w0, w1, w2});
             }
             else
             {
-                r = v2.r;
-                g = v2.g;
-                b = v2.b;
-                a = v2.a;
+                uMin = uMax = vMin = vMax = std::numeric_limits<float>::quiet_NaN();
             }
-
-            if (state.prim.tme)
-            {
-                float is, it, iq;
-                uint16_t iu, iv;
-                if (state.prim.fst)
-                {
-                    iu = static_cast<uint16_t>(v0.u * w0 + v1.u * w1 + v2.u * w2);
-                    iv = static_cast<uint16_t>(v0.v * w0 + v1.v * w1 + v2.v * w2);
-                    is = 0.0f;
-                    it = 0.0f;
-                    iq = 1.0f;
-                }
-                else
-                {
-                    // The GS DDA interpolates the homogeneous S, T and Q
-                    // values. Texel coordinates are calculated from S/Q and
-                    // T/Q only after interpolation.
-                    is = v0.s * w0 + v1.s * w1 + v2.s * w2;
-                    it = v0.t * w0 + v1.t * w1 + v2.t * w2;
-                    iq = v0.q * w0 + v1.q * w1 + v2.q * w2;
-                    iu = 0;
-                    iv = 0;
-                }
-
-                uint32_t texel = SampleTexture(state, is, it, iq, iu, iv);
-
-
-                uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
-                uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
-                uint8_t tb = static_cast<uint8_t>((texel >> 16) & 0xFF);
-                uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
-
-                const auto &tex = ctx.tex0;
-                const uint8_t shadeR = r;
-                const uint8_t shadeG = g;
-                const uint8_t shadeB = b;
-                const uint8_t shadeA = a;
-                const TextureCombineResult color = combineTexture(tex, shadeR, shadeG, shadeB, shadeA, tr, tg, tb, ta);
-
-                r = color.r;
-                g = color.g;
-                b = color.b;
-                a = color.a;
-            }
-
-            const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
-            WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
         }
+        const PageMask512 texMask = texSampleMask(t.tex, ctx.clamp, state.textureWidth, state.textureHeight,
+                                                  uMin, uMax, vMin, vMax);
+        if (!batcher.empty() && texMask.overlaps(batcher.dirtyPages))
+            batcher.flush(ltc);
+
+        t.tc = makeFastTex(state, m_vram, m_clut, bboxArea >= 128, static_cast<uint64_t>(bboxArea), ltc, &syncClut);
+        if (!t.tc.linearPixels && dstMask.overlaps(texMask))
+        {
+            if (canBatch)
+                g_perfStats.bbSelf.fetch_add(1u, std::memory_order_relaxed);
+            canBatch = false;
+        }
+        if (canBatch)
+        {
+            if (t.tc.predecodedClut == syncClut.data())
+            {
+                t.tc.predecodedClut = nullptr;
+                t.tc.clutPredecoded = false;
+            }
+            batcher.bindClut(t.tc, t.tex, state.texa, m_clut, bboxArea >= 128);
+        }
+        else if (!batcher.empty())
+        {
+            batcher.flush(ltc);
+        }
+    }
+    else if (!canBatch && !batcher.empty())
+    {
+        batcher.flush(ltc);
+    }
+
+    if (canBatch)
+    {
+        batcher.pushTri(t, dstMask, ltc);
+    }
+    else
+    {
+        rasterizeTriangleBand(t, minY, maxY);
+        ltc.invalidateMask(dstMask);
     }
 }
 
@@ -1482,6 +3732,7 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
 void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    bandBatcherFor(this).flush(linearTexCacheFor(this));
 
     m_transfer = command;
     m_transferState.x = command.trxpos.dsax;
@@ -1490,6 +3741,25 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
     m_transferState.copiedPixels = 0u;
     m_transferState.direction = command.direction;
     m_transferState.localToHostPendingBytes = 0u;
+
+    if (command.direction == 0u &&
+        (command.bitbltbuf.dbp == 12930u || command.bitbltbuf.dbp == 12931u ||
+         command.bitbltbuf.dbp == 12862u || command.bitbltbuf.dbp == 12926u))
+    {
+        static uint32_t s_uploadTraceCount = 0;
+        if (s_uploadTraceCount < 25u)
+        {
+            ++s_uploadTraceCount;
+            std::cout << "[trace:upload] dbp=" << command.bitbltbuf.dbp
+                      << " dbw=" << static_cast<uint32_t>(command.bitbltbuf.dbw)
+                      << " dpsm=0x" << std::hex << static_cast<uint32_t>(command.bitbltbuf.dpsm) << std::dec
+                      << " dsax=" << command.trxpos.dsax
+                      << " dsay=" << command.trxpos.dsay
+                      << " rrw=" << command.trxreg.rrw
+                      << " rrh=" << command.trxreg.rrh
+                      << std::endl;
+        }
+    }
 
     if (command.direction == 2u)
         PerformLocalToLocalTransfer();
@@ -1505,11 +3775,15 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
         return;
 
+    bandBatcherFor(this).flush(linearTexCacheFor(this));
     const uint32_t dbp = m_transfer.bitbltbuf.dbp;
     const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
     const uint8_t dpsm = m_transfer.bitbltbuf.dpsm;
     const uint32_t rrw = m_transfer.trxreg.rrw;
     const uint32_t dsax = m_transfer.trxpos.dsax;
+    linearTexCacheFor(this).invalidateRect(dpsm, dbp, dbw,
+                                           dsax, m_transfer.trxpos.dsay,
+                                           dsax + rrw - 1u, m_transfer.trxpos.dsay + m_transfer.trxreg.rrh - 1u);
     uint32_t offset = 0u;
 
     auto advancePixel = [&](uint32_t count)
@@ -1599,9 +3873,11 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
             break;
         }
         default:
+            m_texturePageCache.Invalidate();
             return;
         }
     }
+    m_texturePageCache.Invalidate();
 }
 
 void GSCpuBackend::PerformLocalToLocalTransfer()
@@ -1642,6 +3918,14 @@ void GSCpuBackend::PerformLocalToLocalTransfer()
 
     m_transferState.copiedPixels = total;
     m_transferState.direction = 3u;
+    m_texturePageCache.Invalidate();
+    linearTexCacheFor(this).invalidateRect(m_transfer.bitbltbuf.dpsm,
+                                           m_transfer.bitbltbuf.dbp,
+                                           std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u),
+                                           m_transfer.trxpos.dsax,
+                                           m_transfer.trxpos.dsay,
+                                           m_transfer.trxpos.dsax + rrw - 1u,
+                                           m_transfer.trxpos.dsay + rrh - 1u);
 }
 
 void GSCpuBackend::PerformLocalToHostTransfer()
@@ -1732,6 +4016,7 @@ bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     if (!m_vram || context.frame.fbw == 0u)
         return false;
 
+    bandBatcherFor(this).flush(linearTexCacheFor(this));
     const uint32_t x0 = context.scissor.x0;
     const uint32_t x1 = std::max<uint32_t>(x0, context.scissor.x1);
     const uint32_t y0 = context.scissor.y0;
@@ -1898,6 +4183,12 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         if (request.vsyncTick >= s_lastPresentLogTick + 60u)
         {
             s_lastPresentLogTick = request.vsyncTick;
+            std::vector<uint8_t> ctx0Pixels;
+            uint32_t ctx0NonBlack = 0u;
+            if (CopyFrameToHostRgba(request.contextFrames[0], width1 ? width1 : 640u, height1 ? height1 : 448u, ctx0Pixels, false, true, true, 0u, 0u))
+            {
+                ctx0NonBlack = countNonBlackPixels(ctx0Pixels, width1 ? width1 : 640u, height1 ? height1 : 448u);
+            }
             std::cout << "[gs:present] tick=" << request.vsyncTick
                       << " valid1=" << valid1 << " valid2=" << valid2
                       << " pmode=0x" << std::hex << request.pmode
@@ -1906,6 +4197,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                       << " fbp1=" << displayFrame1.fbp
                       << " fbp2=" << displayFrame2.fbp
                       << " ctx0fbp=" << request.contextFrames[0].fbp
+                      << " ctx0nb=" << ctx0NonBlack
                       << " ctx1fbp=" << request.contextFrames[1].fbp
                       << std::endl;
         }
@@ -1936,9 +4228,9 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         if (pixels.empty() && !CopyFrameToHostRgba(displayFrame, width, height, pixels, preserveAlpha, true, true, origin.x, origin.y))
             return false;
 
-        if (!usedPreferred && countNonBlackPixels(pixels, width, height) == 0u)
+        const uint32_t dispNonBlack = usedPreferred ? 1u : countNonBlackPixels(pixels, width, height);
+        if (!usedPreferred && dispNonBlack == 0u)
         {
-            static uint32_t s_fallbackLogCount = 0;
             for (const GSFrameReg &candidate : request.contextFrames)
             {
                 if (candidate.fbp == selected.fbp && candidate.fbw == selected.fbw && candidate.psm == selected.psm)
@@ -1946,15 +4238,14 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                 std::vector<uint8_t> candidatePixels;
                 const bool copyOk = CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, true, 0u, 0u);
                 const uint32_t candNonBlack = copyOk ? countNonBlackPixels(candidatePixels, width, height) : 0u;
-                if (++s_fallbackLogCount <= 20 || (s_fallbackLogCount % 100) == 0)
-                {
+                PS2_IF_AGRESSIVE_LOGS({
                     std::cout << "[gs:fallback] candFbp=" << candidate.fbp
                               << " fbw=" << candidate.fbw
                               << " psm=" << static_cast<uint32_t>(candidate.psm)
                               << " copyOk=" << copyOk
                               << " nonBlack=" << candNonBlack
                               << std::endl;
-                }
+                });
                 if (!copyOk)
                     continue;
                 if (candNonBlack > 0u || candidate.fbp == 0u)
@@ -1974,8 +4265,8 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         GSFrameReg selected1{}, selected2{};
         std::vector<uint8_t> crt1, crt2;
         bool preferred1 = false, preferred2 = false;
-        const bool isFieldSized1 = fieldMode || (displayFrame1.fbp < 140u && height1 > 256u);
-        const bool isFieldSized2 = fieldMode || (displayFrame2.fbp < 140u && height2 > 256u);
+        const bool isFieldSized1 = (fieldMode || (displayFrame1.fbp < 140u && height1 > 256u)) && displayFrame1.fbp < 140u;
+        const bool isFieldSized2 = (fieldMode || (displayFrame2.fbp < 140u && height2 > 256u)) && displayFrame2.fbp < 140u;
         const uint32_t vramH1 = isFieldSized1 ? ((height1 >= 256u) ? (height1 / 2u) : height1) : height1;
         const uint32_t vramH2 = isFieldSized2 ? ((height2 >= 256u) ? (height2 / 2u) : height2) : height2;
         const uint32_t targetH1 = isFieldSized1 ? ((height1 >= 256u) ? height1 : (height1 * 2u)) : height1;
@@ -2028,7 +4319,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     const GSDisplayReadOrigin &origin = valid1 ? origin1 : origin2;
     const uint32_t rawWidth = valid1 ? width1 : width2;
     const uint32_t rawHeight = valid1 ? height1 : height2;
-    const bool isFieldSizedBuffer = fieldMode || (displayFrame.fbp < 140u && rawHeight > 256u);
+    const bool isFieldSizedBuffer = (fieldMode || (displayFrame.fbp < 140u && rawHeight > 256u)) && displayFrame.fbp < 140u;
     const uint32_t vramH = isFieldSizedBuffer ? ((rawHeight >= 256u) ? (rawHeight / 2u) : rawHeight) : rawHeight;
     const uint32_t targetH = isFieldSizedBuffer ? ((rawHeight >= 256u) ? rawHeight : (rawHeight * 2u)) : rawHeight;
     result.width = rawWidth;
@@ -2043,3 +4334,42 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     result.sourceFbp = selected.fbp;
     return result;
 }
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+namespace
+{
+    LONG WINAPI ps2RecompCrashVeh(EXCEPTION_POINTERS *info)
+    {
+        if (info && info->ExceptionRecord && info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+        {
+            const uintptr_t modBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            const uintptr_t rip = reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress);
+            std::cerr << "[CRASH-VEH] AV rip=0x" << std::hex << rip
+                      << " rva=0x" << (rip - modBase)
+                      << " addr=0x" << info->ExceptionRecord->ExceptionInformation[1]
+                      << std::dec
+                      << " prim=" << g_perfStats.gsPrim.load(std::memory_order_relaxed)
+                      << " phase=" << g_perfStats.gsPhase.load(std::memory_order_relaxed)
+                      << std::endl;
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    void registerCrashTrace()
+    {
+        AddVectoredExceptionHandler(1, ps2RecompCrashVeh);
+    }
+}
+#else
+namespace
+{
+    void registerCrashTrace() {}
+}
+#endif

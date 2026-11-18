@@ -497,6 +497,28 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (qwCount > 0)
             {
+                static int s_vdDbg = 0;
+                if (s_vdDbg < 5 && qwCount * 16u >= 1024u)
+                {
+                    uint32_t hits = 0u;
+                    for (uint32_t off = 0; off + 8u <= qwCount * 16u; off += 8u)
+                    {
+                        uint16_t xw = 0;
+                        std::memcpy(&xw, data + pos + off, 2);
+                        if (xw >= 38194u && xw <= 38202u)
+                            ++hits;
+                    }
+                    if (hits >= 5u)
+                    {
+                        ++s_vdDbg;
+                        const bool inRdram = (data >= m_rdram && data < m_rdram + PS2_RAM_SIZE);
+                        const bool inSpr = (data >= m_scratchpad && data < m_scratchpad + PS2_SCRATCHPAD_SIZE);
+                        std::cout << "[vif-direct:9536] sizeBytes=" << sizeBytes << " qw=" << qwCount
+                                  << " inRdram=" << inRdram << " inSpr=" << inSpr
+                                  << " off=0x" << std::hex << (inRdram ? (data + pos - m_rdram) : (inSpr ? (data + pos - m_scratchpad) : 0))
+                                  << std::dec << " hits=" << hits << std::endl;
+                    }
+                }
                 const bool directHl = (opcode == VIF_DIRECTHL);
                 submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
 
