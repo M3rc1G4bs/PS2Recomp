@@ -4,6 +4,7 @@
 #include "runtime/ps2_memory.h"
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +14,9 @@
 namespace
 {
     static constexpr uint32_t kHostFrameWidth = 640u;
+    std::atomic<uint64_t> g_gsGifGen{0u};
+    std::atomic<uint64_t> g_gsDisplayRegGen{0u};
+    std::atomic<bool> g_gsDebugHistoryWanted{false};
 
     GSPrimReg decodePrimRegister(uint64_t value)
     {
@@ -265,6 +269,7 @@ GSDebugSnapshot GS::getDebugSnapshot() const
 
 std::vector<GSDebugHistoryEntry> GS::getDebugHistory() const
 {
+    g_gsDebugHistoryWanted.store(true, std::memory_order_release);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
 
     std::vector<GSDebugHistoryEntry> out;
@@ -295,6 +300,8 @@ bool GS::isDebugHistoryPaused() const
 
 void GS::setDebugHistoryPaused(bool paused)
 {
+    if (!paused)
+        g_gsDebugHistoryWanted.store(true, std::memory_order_release);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_debugHistoryPaused = paused;
 }
@@ -322,7 +329,7 @@ GSDebugHistoryEntry GS::makeDebugEventUnlocked(GSDebugEventKind kind) const
 
 void GS::recordDebugEventUnlocked(GSDebugHistoryEntry entry)
 {
-    if (m_debugHistoryPaused)
+    if (m_debugHistoryPaused || !g_gsDebugHistoryWanted.load(std::memory_order_relaxed))
     {
         return;
     }
@@ -352,7 +359,7 @@ void GS::recordDebugEventUnlocked(GSDebugHistoryEntry entry)
 
 void GS::recordGifTagDebugEventUnlocked(uint32_t sizeBytes, uint32_t nloop, uint8_t flg, uint32_t nreg)
 {
-    if (m_debugHistoryPaused)
+    if (m_debugHistoryPaused || !g_gsDebugHistoryWanted.load(std::memory_order_relaxed))
     {
         return;
     }
@@ -367,7 +374,7 @@ void GS::recordGifTagDebugEventUnlocked(uint32_t sizeBytes, uint32_t nloop, uint
 
 void GS::recordRegisterDebugEventUnlocked(uint8_t regAddr, uint64_t value)
 {
-    if (m_debugHistoryPaused)
+    if (m_debugHistoryPaused || !g_gsDebugHistoryWanted.load(std::memory_order_relaxed))
     {
         return;
     }
@@ -410,7 +417,7 @@ void GS::recordRegisterDebugEventUnlocked(uint8_t regAddr, uint64_t value)
 
 void GS::recordDrawDebugEventUnlocked(int vertexCount)
 {
-    if (m_debugHistoryPaused)
+    if (m_debugHistoryPaused || !g_gsDebugHistoryWanted.load(std::memory_order_relaxed))
     {
         return;
     }
@@ -447,7 +454,7 @@ void GS::recordDrawDebugEventUnlocked(int vertexCount)
 
 void GS::recordTransferDebugEventUnlocked()
 {
-    if (m_debugHistoryPaused)
+    if (m_debugHistoryPaused || !g_gsDebugHistoryWanted.load(std::memory_order_relaxed))
     {
         return;
     }
@@ -459,7 +466,7 @@ void GS::recordTransferDebugEventUnlocked()
 
 void GS::recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp, uint32_t width, uint32_t height, bool usedPreferred)
 {
-    if (m_debugHistoryPaused)
+    if (m_debugHistoryPaused || !g_gsDebugHistoryWanted.load(std::memory_order_relaxed))
     {
         return;
     }
@@ -526,7 +533,25 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
 
 void GS::latchHostPresentationFrame()
 {
+    static const bool s_gsProf = []() {
+        const char *e = std::getenv("PS2X_PROFILE");
+        return e && e[0] == '1';
+    }();
+    static uint64_t s_presNs = 0, s_presCalls = 0;
+    static auto s_presLast = std::chrono::steady_clock::now();
+    const auto pt0 = s_gsProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     GSPresentationRequest request{};
+    uint64_t curGifGen = 0u;
+    uint64_t curDispGen = 0u;
+    bool skipLatch = false;
+    static uint64_t s_lastLatchedGifGen = 0u;
+    static uint64_t s_lastLatchedDispGen = 0u;
+    static uint64_t s_lastLatchedDispfb1 = 0u;
+    static uint64_t s_lastLatchedDispfb2 = 0u;
+    static uint64_t s_lastLatchedDisplay1 = 0u;
+    static uint64_t s_lastLatchedDisplay2 = 0u;
+    static auto s_lastLatchTime = std::chrono::steady_clock::time_point{};
+    const auto latchNow = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
         if (!m_backend || !m_privRegs)
@@ -538,7 +563,35 @@ void GS::latchHostPresentationFrame()
             return;
         }
         request = buildPresentationRequestUnlocked();
+        curGifGen = g_gsGifGen.load(std::memory_order_acquire);
+        curDispGen = g_gsDisplayRegGen.load(std::memory_order_acquire);
+        if (m_hasHostPresentationFrame)
+        {
+            const bool dispChanged =
+                (curDispGen != s_lastLatchedDispGen) ||
+                (request.dispfb1 != s_lastLatchedDispfb1) ||
+                (request.dispfb2 != s_lastLatchedDispfb2) ||
+                (request.display1 != s_lastLatchedDisplay1) ||
+                (request.display2 != s_lastLatchedDisplay2);
+            if (!dispChanged)
+            {
+                const auto sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(latchNow - s_lastLatchTime).count();
+                if (curGifGen == s_lastLatchedGifGen || sinceMs < 100)
+                {
+                    skipLatch = true;
+                }
+            }
+        }
     }
+    if (skipLatch)
+        return;
+    s_lastLatchedGifGen = curGifGen;
+    s_lastLatchedDispGen = curDispGen;
+    s_lastLatchedDispfb1 = request.dispfb1;
+    s_lastLatchedDispfb2 = request.dispfb2;
+    s_lastLatchedDisplay1 = request.display1;
+    s_lastLatchedDisplay2 = request.display2;
+    s_lastLatchTime = latchNow;
 
     PresentationFrame frame{};
     {
@@ -566,6 +619,18 @@ void GS::latchHostPresentationFrame()
         m_hostPresentationSourceFbp = sourceFbp;
         m_hostPresentationUsedPreferred = usedPreferred;
         m_hasHostPresentationFrame = hasFrame;
+    }
+    if (s_gsProf)
+    {
+        const auto pt1 = std::chrono::steady_clock::now();
+        s_presNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(pt1 - pt0).count());
+        ++s_presCalls;
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(pt1 - s_presLast).count() >= 1000)
+        {
+            std::cout << "[prof:present] ms=" << (s_presNs / 1e6) << " calls=" << s_presCalls
+                      << " avgMs=" << (s_presNs / 1e6 / std::max<uint64_t>(1u, s_presCalls)) << std::endl;
+            s_presNs = 0; s_presCalls = 0; s_presLast = pt1;
+        }
     }
 
     if (hasFrame)
@@ -640,9 +705,38 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
 
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    static const bool s_gifProf = []() {
+        const char *e = std::getenv("PS2X_PROFILE");
+        return e && e[0] == '1';
+    }();
+    static uint64_t s_gifNs = 0, s_gifCalls = 0, s_gifBytes = 0, s_gifWaitNs = 0;
+    static auto s_gifLast = std::chrono::steady_clock::now();
+    const auto gt0 = s_gifProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    const auto gtLock = s_gifProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    struct GifProfGuard {
+        bool enabled;
+        std::chrono::steady_clock::time_point t0, tLock;
+        uint32_t bytes;
+        uint64_t &ns, &calls, &totalBytes, &waitNs;
+        std::chrono::steady_clock::time_point &last;
+        ~GifProfGuard() {
+            if (!enabled) return;
+            const auto t1 = std::chrono::steady_clock::now();
+            waitNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(tLock - t0).count());
+            ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - tLock).count());
+            ++calls;
+            totalBytes += bytes;
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(t1 - last).count() >= 1000) {
+                std::cout << "[prof:gif] ms=" << (ns / 1e6) << " waitMs=" << (waitNs / 1e6)
+                          << " calls=" << calls << " MB=" << (totalBytes / 1048576.0) << std::endl;
+                ns = 0; waitNs = 0; calls = 0; totalBytes = 0; last = t1;
+            }
+        }
+    } gifProfGuard{s_gifProf, gt0, gtLock, sizeBytes, s_gifNs, s_gifCalls, s_gifBytes, s_gifWaitNs, s_gifLast};
     if (!data || sizeBytes < 16 || !m_backend)
         return;
+    g_gsGifGen.fetch_add(1u, std::memory_order_release);
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
         return;
@@ -1500,19 +1594,31 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case 0x59:
         if (m_privRegs)
+        {
             m_privRegs->dispfb1 = value;
+            g_gsDisplayRegGen.fetch_add(1u, std::memory_order_release);
+        }
         break;
     case 0x5a:
         if (m_privRegs)
+        {
             m_privRegs->display1 = value;
+            g_gsDisplayRegGen.fetch_add(1u, std::memory_order_release);
+        }
         break;
     case 0x5b:
         if (m_privRegs)
+        {
             m_privRegs->dispfb2 = value;
+            g_gsDisplayRegGen.fetch_add(1u, std::memory_order_release);
+        }
         break;
     case 0x5c:
         if (m_privRegs)
+        {
             m_privRegs->display2 = value;
+            g_gsDisplayRegGen.fetch_add(1u, std::memory_order_release);
+        }
         break;
     case 0x5f:
         if (m_privRegs)

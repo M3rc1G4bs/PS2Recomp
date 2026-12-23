@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1327,15 +1328,23 @@ void VU1Interpreter::progressXgkick()
     }
 }
 
+static uint64_t g_vuProfXgkickNs = 0u;
 void VU1Interpreter::finishXgkick()
 {
     if (!m_xgkick.active)
         return;
+    static const bool s_xgProf = []() {
+        const char *e = std::getenv("PS2X_PROFILE");
+        return e && e[0] == '1';
+    }();
+    const auto xt0 = s_xgProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
         m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
+    if (s_xgProf)
+        g_vuProfXgkickNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - xt0).count());
     m_xgkick.active = false;
 }
 
@@ -2118,6 +2127,14 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                          uint8_t *vuData, uint32_t dataSize,
                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
 {
+    static const bool s_vuProf = []() {
+        const char *e = std::getenv("PS2X_PROFILE");
+        return e && e[0] == '1';
+    }();
+    static uint64_t s_profNs = 0, s_profCalls = 0, s_profCycles = 0;
+    static auto s_profLast = std::chrono::steady_clock::now();
+    const auto profT0 = s_vuProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const uint64_t profStartCyc = m_cycle;
     m_activeVuData = vuData;
     m_activeVuDataSize = dataSize;
     m_activeGs = &gs;
@@ -2405,4 +2422,23 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_state.cycles = m_cycle;
     if (useVuRounding && previousRoundingMode != -1)
         std::fesetround(previousRoundingMode);
+    if (s_vuProf)
+    {
+        const auto profT1 = std::chrono::steady_clock::now();
+        s_profNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(profT1 - profT0).count());
+        ++s_profCalls;
+        s_profCycles += (m_cycle - profStartCyc);
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(profT1 - s_profLast).count() >= 1000)
+        {
+            const double wallMs = std::chrono::duration<double, std::milli>(profT1 - s_profLast).count();
+            const double xgMs = g_vuProfXgkickNs / 1e6;
+            const double vuSelfMs = (s_profNs / 1e6) - xgMs;
+            std::cout << "[prof:vu1] wall=" << wallMs << "ms vu1Total=" << (s_profNs / 1e6)
+                      << "ms xgkick=" << xgMs << "ms vu1Self=" << vuSelfMs
+                      << "ms calls=" << s_profCalls << " cyc=" << s_profCycles
+                      << " selfMhz=" << (s_profCycles / (std::max(1.0, vuSelfMs * 1e3)))
+                      << " unit=" << (m_unit == Unit::VU1 ? "VU1" : "VU0") << std::endl;
+            s_profNs = 0; g_vuProfXgkickNs = 0; s_profCalls = 0; s_profCycles = 0; s_profLast = profT1;
+        }
+    }
 }

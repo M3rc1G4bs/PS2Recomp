@@ -500,6 +500,8 @@ namespace
             const uint32_t fbByteAddr = resolveFbByteAddr(fpsm, fbp, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
             uint32_t rawFb = 0u;
             uint32_t fbrgba = 0u;
+            uint32_t origRaw32 = 0u;
+            bool haveOrigRaw32 = false;
             if (frmw)
             {
                 if (fbByteAddr != 0xFFFFFFFFu)
@@ -512,9 +514,9 @@ namespace
                     }
                     else
                     {
-                        std::memcpy(&rawFb, vram + fbByteAddr, sizeof(rawFb));
-                        if (is24BitFb)
-                            rawFb &= 0x00FFFFFFu;
+                        std::memcpy(&origRaw32, vram + fbByteAddr, sizeof(origRaw32));
+                        haveOrigRaw32 = true;
+                        rawFb = is24BitFb ? (origRaw32 & 0x00FFFFFFu) : origRaw32;
                     }
                 }
                 else
@@ -570,8 +572,9 @@ namespace
                     }
                     else if (is24BitFb)
                     {
-                        uint32_t cur = 0u;
-                        std::memcpy(&cur, vram + fbByteAddr, sizeof(cur));
+                        uint32_t cur = origRaw32;
+                        if (!haveOrigRaw32)
+                            std::memcpy(&cur, vram + fbByteAddr, sizeof(cur));
                         cur = (cur & 0xFF000000u) | (pixel & 0x00FFFFFFu);
                         std::memcpy(vram + fbByteAddr, &cur, sizeof(cur));
                     }
@@ -684,6 +687,22 @@ namespace
             const int v0 = static_cast<int>(std::floor(sampleV));
             const uint32_t ifx = static_cast<uint32_t>((sampleU - static_cast<float>(u0)) * 256.0f + 0.5f);
             const uint32_t ify = static_cast<uint32_t>((sampleV - static_cast<float>(v0)) * 256.0f + 0.5f);
+
+            if (linearPixels)
+            {
+                const int cx0 = u0 - linX0;
+                const int cy0 = v0 - linY0;
+                if ((wrapU & 3u) <= 1u && (wrapV & 3u) <= 1u &&
+                    static_cast<unsigned>(u0) < static_cast<unsigned>(texW - 1) &&
+                    static_cast<unsigned>(v0) < static_cast<unsigned>(texH - 1) &&
+                    static_cast<unsigned>(cx0) < static_cast<unsigned>(linW - 1) &&
+                    static_cast<unsigned>(cy0) < static_cast<unsigned>(linH - 1))
+                {
+                    const uint32_t *row0 = linearPixels + static_cast<size_t>(cy0) * static_cast<size_t>(linW) + cx0;
+                    const uint32_t *row1 = row0 + linW;
+                    return bilinearLerp8888(row0[0], row0[1], row1[0], row1[1], ifx, ify);
+                }
+            }
 
             const int wu0 = wrapTextureCoordinate(u0, texW, wrapU, minU, maxU);
             const int wu1 = wrapTextureCoordinate(u0 + 1, texW, wrapU, minU, maxU);
@@ -2019,6 +2038,26 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 
 void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
+    static const bool s_clProf = []() {
+        const char *e = std::getenv("PS2X_PROFILE");
+        return e && e[0] == '1';
+    }();
+    static uint64_t s_clNs = 0, s_clCalls = 0, s_clChanged = 0;
+    static auto s_clLast = std::chrono::steady_clock::now();
+    const auto ct0 = s_clProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    struct ClGuard {
+        bool en; std::chrono::steady_clock::time_point t0; uint64_t &ns, &calls; std::chrono::steady_clock::time_point &last; uint64_t &chg;
+        ~ClGuard() {
+            if (!en) return;
+            const auto t1 = std::chrono::steady_clock::now();
+            ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            ++calls;
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(t1 - last).count() >= 1000) {
+                std::cout << "[prof:clut] ms=" << (ns / 1e6) << " calls=" << calls << " changed=" << chg << std::endl;
+                ns = 0; calls = 0; chg = 0; last = t1;
+            }
+        }
+    } clGuard{s_clProf, ct0, s_clNs, s_clCalls, s_clLast, s_clChanged};
     m_texturePageCache.Invalidate();
     const bool fourBit = isFourBitIndexedPsm(tex0.psm);
     const bool sixteenBit = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S;
@@ -2092,6 +2131,7 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
     }
     if (changedSliceMask != 0u)
     {
+        if (s_clProf) ++s_clChanged;
         bandBatcherOnClutChanged(this);
         linearTexCacheFor(this).bumpClutSlices(changedSliceMask);
     }
@@ -2106,7 +2146,10 @@ void GSCpuBackend::Flush()
 void GSCpuBackend::TextureFlush()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    bandBatcherFlush(this, linearTexCacheFor(this));
+    // DrawSprite, DrawTriangle, UploadImage, LoadClut, and ClearFramebuffer already
+    // flush BandBatcher on exact PageMask512 overlap with dirtyPages, so flushing
+    // all bands unconditionally on every TEXFLUSH destroys batching and serializes
+    // the 7-worker pool ~87-114x per frame.
     m_texturePageCache.Invalidate();
 }
 
@@ -3006,9 +3049,18 @@ namespace
                                                   ? (s.tc.linearPixels + static_cast<size_t>(cy1) * static_cast<size_t>(s.tc.linW))
                                                   : nullptr;
 
+                    const bool simpleWrapU = (s.tc.wrapU & 3u) <= 1u;
+                    const bool simpleWrapV = (s.tc.wrapV & 3u) <= 1u;
+                    const bool noEarlyZ = (s.fb.ztestMethod == 1u);
+                    const bool fastLinRowOk = s.tc.linearPixels && simpleWrapU &&
+                                              static_cast<unsigned>(cy0) < linH && static_cast<unsigned>(cy1) < linH &&
+                                              linW >= 2u;
+                    const int linX0 = s.tc.linX0;
+                    const int texWm1 = s.tc.texW - 1;
+                    const uint32_t linWm1 = (linW > 0u) ? (linW - 1u) : 0u;
                     for (int x = s.drawX0; x <= s.drawX1; ++x, texUf += s.duDx)
                     {
-                        if (!s.fb.checkEarlyZ(x, y, s.z1))
+                        if (!noEarlyZ && !s.fb.checkEarlyZ(x, y, s.z1))
                             continue;
                         float sampleUf = texUf;
                         if (s.fst)
@@ -3019,16 +3071,30 @@ namespace
                         const float suBase = sampleUf - 0.5f;
                         const int tu0 = static_cast<int>(std::floor(suBase));
                         const uint32_t ifx = static_cast<uint32_t>((suBase - static_cast<float>(tu0)) * 256.0f + 0.5f);
-                        const int wu0 = wrapTextureCoordinate(tu0, s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
-                        const int wu1 = wrapTextureCoordinate(tu0 + 1, s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
-                        const int cx0 = std::clamp(wu0, 0, s.tc.texW - 1) - s.tc.linX0;
-                        const int cx1 = std::clamp(wu1, 0, s.tc.texW - 1) - s.tc.linX0;
-                        const bool linOk = (linRow0 != nullptr) && (linRow1 != nullptr) &&
-                                           static_cast<unsigned>(cx0) < linW && static_cast<unsigned>(cx1) < linW;
-                        const uint32_t c00 = linOk ? linRow0[cx0] : s.tc.sampleWrapped(wu0, wv0);
-                        const uint32_t c10 = linOk ? linRow0[cx1] : s.tc.sampleWrapped(wu1, wv0);
-                        const uint32_t c01 = linOk ? linRow1[cx0] : s.tc.sampleWrapped(wu0, wv1);
-                        const uint32_t c11 = linOk ? linRow1[cx1] : s.tc.sampleWrapped(wu1, wv1);
+                        uint32_t c00, c10, c01, c11;
+                        if (fastLinRowOk &&
+                            static_cast<unsigned>(tu0) < static_cast<unsigned>(texWm1) &&
+                            static_cast<unsigned>(tu0 - linX0) < linWm1)
+                        {
+                            const int cx0 = tu0 - linX0;
+                            c00 = linRow0[cx0];
+                            c10 = linRow0[cx0 + 1];
+                            c01 = linRow1[cx0];
+                            c11 = linRow1[cx0 + 1];
+                        }
+                        else
+                        {
+                            const int wu0 = wrapTextureCoordinate(tu0, s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
+                            const int wu1 = wrapTextureCoordinate(tu0 + 1, s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
+                            const int cx0 = std::clamp(wu0, 0, texWm1) - linX0;
+                            const int cx1 = std::clamp(wu1, 0, texWm1) - linX0;
+                            const bool linOk = (linRow0 != nullptr) && (linRow1 != nullptr) &&
+                                               static_cast<unsigned>(cx0) < linW && static_cast<unsigned>(cx1) < linW;
+                            c00 = linOk ? linRow0[cx0] : s.tc.sampleWrapped(wu0, wv0);
+                            c10 = linOk ? linRow0[cx1] : s.tc.sampleWrapped(wu1, wv0);
+                            c01 = linOk ? linRow1[cx0] : s.tc.sampleWrapped(wu0, wv1);
+                            c11 = linOk ? linRow1[cx1] : s.tc.sampleWrapped(wu1, wv1);
+                        }
                         const uint32_t texel = bilinearLerp8888(c00, c10, c01, c11, ifx, ify);
                         const TextureCombineResult color = combineTexture(s.tex, s.r, s.g, s.b, s.a,
                                                                           static_cast<uint8_t>(texel & 0xFFu),
@@ -3037,6 +3103,7 @@ namespace
                                                                           static_cast<uint8_t>((texel >> 24) & 0xFFu));
                         s.fb.writePixelAfterZ(x, y, s.z1, color.r, color.g, color.b, color.a, s.fog);
                     }
+                    (void)simpleWrapV;
                 }
             }
         }
@@ -3074,6 +3141,23 @@ namespace
         const int spanW = t.maxX - t.minX;
         double w0Row = t.w0AtMin + static_cast<double>(yStart - t.minY) * t.dw0dy;
         double w1Row = t.w1AtMin + static_cast<double>(yStart - t.minY) * t.dw1dy;
+        const double dzdx = t.dz10 * t.dw1dx + t.dz20 * t.dw2dx;
+        const float fdw0dx = static_cast<float>(t.dw0dx);
+        const float fdw1dx = static_cast<float>(t.dw1dx);
+        const float fdw2dx = static_cast<float>(t.dw2dx);
+        const float drdx = t.v0.r * fdw0dx + t.v1.r * fdw1dx + t.v2.r * fdw2dx;
+        const float dgdx = t.v0.g * fdw0dx + t.v1.g * fdw1dx + t.v2.g * fdw2dx;
+        const float dbdx = t.v0.b * fdw0dx + t.v1.b * fdw1dx + t.v2.b * fdw2dx;
+        const float dadx = t.v0.a * fdw0dx + t.v1.a * fdw1dx + t.v2.a * fdw2dx;
+        const float dfogdx = t.v0.fog * fdw0dx + t.v1.fog * fdw1dx + t.v2.fog * fdw2dx;
+        const float texWf = static_cast<float>(t.tc.texW);
+        const float texHf = static_cast<float>(t.tc.texH);
+        const float dudxFst = t.v0.u * fdw0dx + t.v1.u * fdw1dx + t.v2.u * fdw2dx;
+        const float dvdxFst = t.v0.v * fdw0dx + t.v1.v * fdw1dx + t.v2.v * fdw2dx;
+        const float dsdx = t.v0.s * fdw0dx + t.v1.s * fdw1dx + t.v2.s * fdw2dx;
+        const float dtdx = t.v0.t * fdw0dx + t.v1.t * fdw1dx + t.v2.t * fdw2dx;
+        const float dqdx = t.v0.q * fdw0dx + t.v1.q * fdw1dx + t.v2.q * fdw2dx;
+        const bool noEarlyZ = (t.fb.ztestMethod == 1u);
 
         for (int y = yStart; y <= yEnd; ++y, w0Row += t.dw0dy, w1Row += t.dw1dy)
         {
@@ -3097,29 +3181,42 @@ namespace
 
             double w0 = w0Row + static_cast<double>(kMin) * t.dw0dx;
             double w1 = w1Row + static_cast<double>(kMin) * t.dw1dx;
+            double w2 = 1.0 - w0 - w1;
+            double zCur = t.v0.z + t.dz10 * w1 + t.dz20 * w2 + 0.5;
+            const float fw0Init = static_cast<float>(w0);
+            const float fw1Init = static_cast<float>(w1);
+            const float fw2Init = static_cast<float>(w2);
+            float rCur = t.v0.r * fw0Init + t.v1.r * fw1Init + t.v2.r * fw2Init;
+            float gCur = t.v0.g * fw0Init + t.v1.g * fw1Init + t.v2.g * fw2Init;
+            float bCur = t.v0.b * fw0Init + t.v1.b * fw1Init + t.v2.b * fw2Init;
+            float aCur = t.v0.a * fw0Init + t.v1.a * fw1Init + t.v2.a * fw2Init;
+            float fogCur = t.v0.fog * fw0Init + t.v1.fog * fw1Init + t.v2.fog * fw2Init;
+            float uCur = t.v0.u * fw0Init + t.v1.u * fw1Init + t.v2.u * fw2Init;
+            float vCur = t.v0.v * fw0Init + t.v1.v * fw1Init + t.v2.v * fw2Init;
+            float sCur = t.v0.s * fw0Init + t.v1.s * fw1Init + t.v2.s * fw2Init;
+            float tCur = t.v0.t * fw0Init + t.v1.t * fw1Init + t.v2.t * fw2Init;
+            float qCur = t.v0.q * fw0Init + t.v1.q * fw1Init + t.v2.q * fw2Init;
             const int xStart = t.minX + kMin;
             const int xEnd = t.minX + kMax;
-            for (int x = xStart; x <= xEnd; ++x, w0 += t.dw0dx, w1 += t.dw1dx)
+            for (int x = xStart; x <= xEnd;
+                 ++x, w0 += t.dw0dx, w1 += t.dw1dx, w2 += t.dw2dx, zCur += dzdx,
+                 rCur += drdx, gCur += dgdx, bCur += dbdx, aCur += dadx, fogCur += dfogdx,
+                 uCur += dudxFst, vCur += dvdxFst, sCur += dsdx, tCur += dtdx, qCur += dqdx)
             {
-                const double w2 = 1.0 - w0 - w1;
                 if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
                     continue;
 
-                const uint32_t z = t.constZ ? t.constZVal : static_cast<uint32_t>(t.v0.z + t.dz10 * w1 + t.dz20 * w2 + 0.5);
-                if (!t.fb.checkEarlyZ(x, y, z))
+                const uint32_t z = t.constZ ? t.constZVal : static_cast<uint32_t>(zCur);
+                if (!noEarlyZ && !t.fb.checkEarlyZ(x, y, z))
                     continue;
-
-                const float fw0 = static_cast<float>(w0);
-                const float fw1 = static_cast<float>(w1);
-                const float fw2 = static_cast<float>(w2);
 
                 uint8_t r, g, b, a;
                 if (t.iip)
                 {
-                    r = clampU8(static_cast<int>(t.v0.r * fw0 + t.v1.r * fw1 + t.v2.r * fw2));
-                    g = clampU8(static_cast<int>(t.v0.g * fw0 + t.v1.g * fw1 + t.v2.g * fw2));
-                    b = clampU8(static_cast<int>(t.v0.b * fw0 + t.v1.b * fw1 + t.v2.b * fw2));
-                    a = clampU8(static_cast<int>(t.v0.a * fw0 + t.v1.a * fw1 + t.v2.a * fw2));
+                    r = clampU8(static_cast<int>(rCur));
+                    g = clampU8(static_cast<int>(gCur));
+                    b = clampU8(static_cast<int>(bCur));
+                    a = clampU8(static_cast<int>(aCur));
                 }
                 else
                 {
@@ -3134,19 +3231,16 @@ namespace
                     float texUf, texVf;
                     if (t.fst)
                     {
-                        const uint16_t iu = static_cast<uint16_t>(std::clamp(t.v0.u * fw0 + t.v1.u * fw1 + t.v2.u * fw2, 0.0f, 65535.0f));
-                        const uint16_t iv = static_cast<uint16_t>(std::clamp(t.v0.v * fw0 + t.v1.v * fw1 + t.v2.v * fw2, 0.0f, 65535.0f));
+                        const uint16_t iu = static_cast<uint16_t>(std::clamp(uCur, 0.0f, 65535.0f));
+                        const uint16_t iv = static_cast<uint16_t>(std::clamp(vCur, 0.0f, 65535.0f));
                         texUf = static_cast<float>(iu) * (1.0f / 16.0f);
                         texVf = static_cast<float>(iv) * (1.0f / 16.0f);
                     }
                     else
                     {
-                        const float is = t.v0.s * fw0 + t.v1.s * fw1 + t.v2.s * fw2;
-                        const float it = t.v0.t * fw0 + t.v1.t * fw1 + t.v2.t * fw2;
-                        const float iq = t.v0.q * fw0 + t.v1.q * fw1 + t.v2.q * fw2;
-                        const float invQ = 1.0f / fabsQ(iq);
-                        texUf = is * invQ * static_cast<float>(t.tc.texW);
-                        texVf = it * invQ * static_cast<float>(t.tc.texH);
+                        const float invQ = 1.0f / fabsQ(qCur);
+                        texUf = sCur * invQ * texWf;
+                        texVf = tCur * invQ * texHf;
                     }
 
                     const uint32_t texel = t.linearFilter
@@ -3164,10 +3258,63 @@ namespace
                     a = color.a;
                 }
 
-                const uint8_t fog = t.fb.fge ? clampU8(static_cast<int>(t.v0.fog * fw0 + t.v1.fog * fw1 + t.v2.fog * fw2)) : 0u;
+                const uint8_t fog = t.fb.fge ? clampU8(static_cast<int>(fogCur)) : 0u;
                 t.fb.writePixelAfterZ(x, y, z, r, g, b, a, fog);
             }
         }
+    }
+
+    inline bool gsProfileEnabled()
+    {
+        static const bool s_enabled = []() {
+            const char *e = std::getenv("PS2X_PROFILE");
+            return e && e[0] == '1';
+        }();
+        return s_enabled;
+    }
+
+    enum BbFlushReason : int
+    {
+        kBbOther = 0,
+        kBbTargetChanged,
+        kBbCapacity,
+        kBbSprTexRead,
+        kBbSprNoBatch,
+        kBbTriTexRead,
+        kBbTriNoBatch,
+        kBbExternal,
+        kBbOverlapExternal,
+        kBbReasonCount
+    };
+    int g_bbFlushReason = 0;
+    uint64_t g_bbProfNs = 0u;
+    uint64_t g_bbProfPoolNs = 0u;
+    uint64_t g_bbProfInvNs = 0u;
+    uint64_t g_bbProfInlineNs = 0u;
+    uint64_t g_bbProfCmds = 0u;
+    uint64_t g_bbProfCount[kBbReasonCount] = {};
+    void bbProfMaybePrint(std::chrono::steady_clock::time_point now)
+    {
+        static auto s_last = now;
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - s_last).count() < 1000)
+            return;
+        s_last = now;
+        static const char *kNames[kBbReasonCount] = {"other", "target", "cap", "sprTex", "sprNoBatch", "triTex", "triNoBatch", "external", "ovlExt"};
+        uint64_t total = 0u;
+        for (int i = 0; i < kBbReasonCount; ++i)
+            total += g_bbProfCount[i];
+        std::cout << "[prof:bb] flushes=" << total << " ms=" << (g_bbProfNs / 1e6)
+                  << " pool=" << (g_bbProfPoolNs / 1e6) << " inl=" << (g_bbProfInlineNs / 1e6)
+                  << " inv=" << (g_bbProfInvNs / 1e6)
+                  << " cmds=" << g_bbProfCmds;
+        for (int i = 0; i < kBbReasonCount; ++i)
+            if (g_bbProfCount[i] != 0u)
+                std::cout << " " << kNames[i] << "=" << g_bbProfCount[i];
+        std::cout << std::endl;
+        g_bbProfNs = 0u; g_bbProfPoolNs = 0u; g_bbProfInvNs = 0u; g_bbProfInlineNs = 0u;
+        g_bbProfCmds = 0u;
+        for (int i = 0; i < kBbReasonCount; ++i)
+            g_bbProfCount[i] = 0u;
     }
 
     class BandBatcher
@@ -3188,6 +3335,10 @@ namespace
             for (auto &bin : bandBins)
                 bin.clear();
             dirtyPages.w.fill(0ull);
+            dirtyX0 = INT32_MAX;
+            dirtyY0 = INT32_MAX;
+            dirtyX1 = INT32_MIN;
+            dirtyY1 = INT32_MIN;
             clutSnapshots.clear();
             clutTables.clear();
             clutTableKeys.clear();
@@ -3205,6 +3356,7 @@ namespace
             if (fb.fbp != batchFbp || fb.fbw != batchFbw || fb.fpsm != batchFpsm ||
                 (usesZ && batchHasZ && (fb.zbp != batchZbp || fb.zpsm != batchZpsm)))
             {
+                g_bbFlushReason = kBbTargetChanged;
                 flush(ltc);
             }
         }
@@ -3307,12 +3459,19 @@ namespace
             cmd.spr = s;
             cmds.push_back(std::move(cmd));
             dirtyPages.merge(dstMask);
+            if (s.drawX0 < dirtyX0) dirtyX0 = s.drawX0;
+            if (s.drawY0 < dirtyY0) dirtyY0 = s.drawY0;
+            if (s.drawX1 > dirtyX1) dirtyX1 = s.drawX1;
+            if (s.drawY1 > dirtyY1) dirtyY1 = s.drawY1;
             const int b0 = clampInt(s.drawY0 >> 6, 0, kNumBands - 1);
             const int b1 = clampInt(s.drawY1 >> 6, 0, kNumBands - 1);
             for (int b = b0; b <= b1; ++b)
                 bandBins[b].push_back(idx);
             if (cmds.size() >= 4096u)
+            {
+                g_bbFlushReason = kBbCapacity;
                 flush(ltc);
+            }
         }
 
         void pushTri(const TriExec &t, const PageMask512 &dstMask, LinearTexCache &ltc)
@@ -3325,12 +3484,19 @@ namespace
             cmd.tri = t;
             cmds.push_back(std::move(cmd));
             dirtyPages.merge(dstMask);
+            if (t.minX < dirtyX0) dirtyX0 = t.minX;
+            if (t.minY < dirtyY0) dirtyY0 = t.minY;
+            if (t.maxX > dirtyX1) dirtyX1 = t.maxX;
+            if (t.maxY > dirtyY1) dirtyY1 = t.maxY;
             const int b0 = clampInt(t.minY >> 6, 0, kNumBands - 1);
             const int b1 = clampInt(t.maxY >> 6, 0, kNumBands - 1);
             for (int b = b0; b <= b1; ++b)
                 bandBins[b].push_back(idx);
             if (cmds.size() >= 4096u)
+            {
+                g_bbFlushReason = kBbCapacity;
                 flush(ltc);
+            }
         }
 
         static void runBandWorker(const void *raw, int bandId)
@@ -3339,6 +3505,8 @@ namespace
             const int bandY0 = bandId * 64;
             const int bandY1 = (bandId == kNumBands - 1) ? 4095 : (bandY0 + 63);
             const auto &bin = self->bandBins[bandId];
+            if (bin.empty())
+                return;
             for (const uint32_t idx : bin)
             {
                 const QueuedCmd &c = self->cmds[idx];
@@ -3351,12 +3519,63 @@ namespace
 
         void flush(LinearTexCache &ltc)
         {
+            const int reason = g_bbFlushReason;
+            g_bbFlushReason = 0;
             if (cmds.empty())
                 return;
             g_perfStats.bbFlushes.fetch_add(1u, std::memory_order_relaxed);
             g_perfStats.bbCmds.fetch_add(cmds.size(), std::memory_order_relaxed);
-            spriteWorkerPool().runBands(kNumBands, runBandWorker, this);
+            const bool prof = gsProfileEnabled();
+            const auto ft0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            int nonEmptyBands = 0;
+            int lastNonEmpty = 0;
+            for (int b = 0; b < kNumBands; ++b)
+            {
+                if (!bandBins[b].empty())
+                {
+                    ++nonEmptyBands;
+                    lastNonEmpty = b;
+                }
+            }
+            if (cmds.size() == 1u && cmds[0].isSprite &&
+                (cmds[0].spr.drawX1 - cmds[0].spr.drawX0 + 1) * (cmds[0].spr.drawY1 - cmds[0].spr.drawY0 + 1) >= 8192 &&
+                (cmds[0].spr.drawY1 - cmds[0].spr.drawY0 + 1) >= 16)
+            {
+                auto runSpr = [](const void *ctx, int y0, int y1) {
+                    rasterizeSpriteRange(*static_cast<const SpriteExec *>(ctx), y0, y1);
+                };
+                spriteWorkerPool().run(cmds[0].spr.drawY0, cmds[0].spr.drawY1, runSpr, &cmds[0].spr);
+                if (prof) g_bbProfPoolNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ft0).count());
+            }
+            else if (nonEmptyBands <= 1)
+            {
+                if (nonEmptyBands == 1)
+                    runBandWorker(this, lastNonEmpty);
+                if (prof) g_bbProfInlineNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ft0).count());
+            }
+            else if (cmds.size() <= 4u)
+            {
+                for (int b = 0; b < kNumBands; ++b)
+                    if (!bandBins[b].empty())
+                        runBandWorker(this, b);
+                if (prof) g_bbProfInlineNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ft0).count());
+            }
+            else
+            {
+                spriteWorkerPool().runBands(kNumBands, runBandWorker, this);
+                if (prof) g_bbProfPoolNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ft0).count());
+            }
+            const auto it0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             ltc.invalidateMask(dirtyPages);
+            if (prof)
+            {
+                const auto ft1 = std::chrono::steady_clock::now();
+                g_bbProfInvNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(ft1 - it0).count());
+                g_bbProfNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(ft1 - ft0).count());
+                g_bbProfCmds += cmds.size();
+                ++g_bbProfCount[(reason >= 0 && reason < kBbReasonCount) ? reason : 0];
+                bbProfMaybePrint(ft1);
+            }
             reset();
         }
 
@@ -3372,6 +3591,8 @@ namespace
         bool batchHasZ = false;
         uint32_t batchFbp = 0u, batchFbw = 0u, batchFpsm = 0u;
         uint32_t batchZbp = 0u, batchZpsm = 0u;
+        int32_t dirtyX0 = INT32_MAX, dirtyY0 = INT32_MAX;
+        int32_t dirtyX1 = INT32_MIN, dirtyY1 = INT32_MIN;
     };
 
     BandBatcher &bandBatcherFor(const void *owner)
@@ -3407,6 +3628,8 @@ namespace
 
     void bandBatcherFlush(const void *owner, LinearTexCache &ltc)
     {
+        if (g_bbFlushReason == 0)
+            g_bbFlushReason = kBbExternal;
         bandBatcherFor(owner).flush(ltc);
     }
 
@@ -3414,7 +3637,11 @@ namespace
     {
         BandBatcher &batcher = bandBatcherFor(owner);
         if (!batcher.empty() && batcher.dirtyPages.overlaps(mask))
+        {
+            if (g_bbFlushReason == 0)
+                g_bbFlushReason = kBbOverlapExternal;
             batcher.flush(ltc);
+        }
     }
 
     // Conservative page mask of the texels a primitive can sample, given its UV range.
@@ -3539,7 +3766,25 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                                                              uMin, uMax, vMin, vMax, s.linearFilter, 0.0f, false);
         const PageMask512 texMask = texSampleMask(s.tex, texRect);
         if (!batcher.empty() && texMask.overlaps(batcher.dirtyPages))
-            batcher.flush(ltc);
+        {
+            const bool sameColorTarget =
+                batcher.hasTarget &&
+                s.tex.tbp0 == batcher.batchFbp &&
+                s.tex.tbw == batcher.batchFbw &&
+                s.tex.psm == batcher.batchFpsm &&
+                (!batcher.batchHasZ || s.tex.tbp0 != batcher.batchZbp);
+            const bool pixelDisjoint =
+                sameColorTarget &&
+                (static_cast<int32_t>(texRect.x1) < batcher.dirtyX0 ||
+                 static_cast<int32_t>(texRect.x0) > batcher.dirtyX1 ||
+                 static_cast<int32_t>(texRect.y1) < batcher.dirtyY0 ||
+                 static_cast<int32_t>(texRect.y0) > batcher.dirtyY1);
+            if (!pixelDisjoint)
+            {
+                g_bbFlushReason = kBbSprTexRead;
+                batcher.flush(ltc);
+            }
+        }
 
         const bool selfOverlap = dstMask.overlaps(texMask);
         TexSampleRect cacheRect = texRect;
@@ -3586,6 +3831,7 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
         }
         else if (!batcher.empty())
         {
+            g_bbFlushReason = kBbSprNoBatch;
             batcher.flush(ltc);
         }
 
@@ -3616,7 +3862,10 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
         if (!fb.fge && !constMask.writesAnything())
             return;
         if (!canBatch && !batcher.empty())
+        {
+            g_bbFlushReason = kBbSprNoBatch;
             batcher.flush(ltc);
+        }
 
         const bool preserveDestAlpha = constMask.writeRgb && !constMask.writeAlpha && fb.is32BitFb;
         s.solidFastClear = !fb.fge && fb.ztestMethod == 1u && !fb.dateEnabled && !fb.abe &&
@@ -3827,7 +4076,10 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                                                              uMin, uMax, vMin, vMax, t.linearFilter, 1.0f, false);
         const PageMask512 texMask = texSampleMask(t.tex, texRect);
         if (!batcher.empty() && texMask.overlaps(batcher.dirtyPages))
+        {
+            g_bbFlushReason = kBbTriTexRead;
             batcher.flush(ltc);
+        }
 
         const bool selfOverlap = dstMask.overlaps(texMask);
         t.tc = makeFastTex(state, m_vram, m_clut, bboxArea >= 128, static_cast<uint64_t>(bboxArea), ltc, &syncClut, &texRect, selfOverlap, &texRect);
@@ -3848,11 +4100,13 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
         }
         else if (!batcher.empty())
         {
+            g_bbFlushReason = kBbTriNoBatch;
             batcher.flush(ltc);
         }
     }
     else if (!canBatch && !batcher.empty())
     {
+        g_bbFlushReason = kBbTriNoBatch;
         batcher.flush(ltc);
     }
 
@@ -3974,115 +4228,228 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
 
 void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
+    static const bool s_upProf = []() {
+        const char *e = std::getenv("PS2X_PROFILE");
+        return e && e[0] == '1';
+    }();
+    static uint64_t s_upNs = 0, s_upCalls = 0, s_upBytes = 0;
+    static auto s_upLast = std::chrono::steady_clock::now();
+    const auto ut0 = s_upProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
         return;
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
         return;
 
-    bandBatcherFor(this).flush(linearTexCacheFor(this));
     const uint32_t dbp = m_transfer.bitbltbuf.dbp;
     const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
     const uint8_t dpsm = m_transfer.bitbltbuf.dpsm;
     const uint32_t rrw = m_transfer.trxreg.rrw;
+    const uint32_t rrh = m_transfer.trxreg.rrh;
     const uint32_t dsax = m_transfer.trxpos.dsax;
-    linearTexCacheFor(this).invalidateRect(dpsm, dbp, dbw,
-                                           dsax, m_transfer.trxpos.dsay,
-                                           dsax + rrw - 1u, m_transfer.trxpos.dsay + m_transfer.trxreg.rrh - 1u);
+    const uint32_t dsay = m_transfer.trxpos.dsay;
+
+    const PageMask512 dstMask = PageMask512::fromRect(dpsm, dbp, dbw, dsax, dsay, dsax + rrw - 1u, dsay + rrh - 1u);
+    bandBatcherFlushIfOverlaps(this, dstMask, linearTexCacheFor(this));
+    linearTexCacheFor(this).invalidateRect(dpsm, dbp, dbw, dsax, dsay, dsax + rrw - 1u, dsay + rrh - 1u);
+
     uint32_t offset = 0u;
+    uint32_t copied = m_transferState.copiedPixels;
+    const uint32_t totalPixels = m_transferState.totalPixels;
+    uint32_t x = m_transferState.x;
+    uint32_t y = m_transferState.y;
+    const uint32_t maxX = dsax + rrw;
 
-    auto advancePixel = [&](uint32_t count)
-    {
-        const uint32_t totalPixels = m_transferState.totalPixels;
-        m_transferState.copiedPixels =
-            std::min<uint32_t>(totalPixels, m_transferState.copiedPixels + count);
-
+    auto commitState = [&]() {
+        m_transferState.copiedPixels = std::min<uint32_t>(totalPixels, copied);
         if (m_transferState.copiedPixels >= totalPixels)
         {
             m_transferState.direction = 3u;
             m_transferState.totalPixels = 0u;
-            return;
+            m_transferState.x = dsax;
+            m_transferState.y = dsay;
         }
-
-        m_transferState.x = dsax + (m_transferState.copiedPixels % rrw);
-        m_transferState.y = m_transfer.trxpos.dsay + (m_transferState.copiedPixels / rrw);
+        else
+        {
+            m_transferState.x = x;
+            m_transferState.y = y;
+        }
     };
 
-    while (offset < sizeBytes && m_transferState.direction == 0u)
+    switch (dpsm)
     {
-        switch (dpsm)
+    case GS_PSM_CT32:
+        while (offset + 4u <= sizeBytes && copied < totalPixels)
         {
-        case GS_PSM_CT32:
-        case GS_PSM_Z32:
-        {
-            if (sizeBytes - offset < 4u)
-                return;
-            uint32_t value = 0u;
-            std::memcpy(&value, data + offset, sizeof(value));
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
-            offset += 4u;
-            advancePixel(1u);
-            break;
+            const uint32_t remRow = maxX - x;
+            const uint32_t remTot = totalPixels - copied;
+            const uint32_t remBytes = (sizeBytes - offset) >> 2u;
+            const uint32_t span = std::min(remRow, std::min(remTot, remBytes));
+            for (uint32_t i = 0u; i < span; ++i)
+            {
+                uint32_t value = 0u;
+                std::memcpy(&value, data + offset + (i << 2u), 4u);
+                GSMem::PixelStorageTraits<GSMem::C32>::Write(GSMem::PageTableC32, m_vram, dbp, dbw, x + i, y, value);
+            }
+            offset += span << 2u;
+            copied += span;
+            x += span;
+            if (x >= maxX) { x = dsax; ++y; }
         }
-        case GS_PSM_CT24:
-        case GS_PSM_Z24:
+        break;
+    case GS_PSM_Z32:
+        while (offset + 4u <= sizeBytes && copied < totalPixels)
         {
-            if (sizeBytes - offset < 3u)
-                return;
-            const uint32_t value = static_cast<uint32_t>(data[offset]) |
-                                   (static_cast<uint32_t>(data[offset + 1u]) << 8u) |
-                                   (static_cast<uint32_t>(data[offset + 2u]) << 16u);
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
-            offset += 3u;
-            advancePixel(1u);
-            break;
+            const uint32_t span = std::min(maxX - x, std::min(totalPixels - copied, (sizeBytes - offset) >> 2u));
+            for (uint32_t i = 0u; i < span; ++i)
+            {
+                uint32_t value = 0u;
+                std::memcpy(&value, data + offset + (i << 2u), 4u);
+                GSMem::PixelStorageTraits<GSMem::Z32>::Write(GSMem::PageTableZ32, m_vram, dbp, dbw, x + i, y, value);
+            }
+            offset += span << 2u;
+            copied += span;
+            x += span;
+            if (x >= maxX) { x = dsax; ++y; }
         }
-        case GS_PSM_CT16:
-        case GS_PSM_CT16S:
-        case GS_PSM_Z16:
-        case GS_PSM_Z16S:
+        break;
+    case GS_PSM_CT24:
+        while (offset + 3u <= sizeBytes && copied < totalPixels)
         {
-            if (sizeBytes - offset < 2u)
-                return;
-            uint16_t value = 0u;
-            std::memcpy(&value, data + offset, sizeof(value));
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
-            offset += 2u;
-            advancePixel(1u);
-            break;
+            const uint32_t span = std::min(maxX - x, std::min(totalPixels - copied, (sizeBytes - offset) / 3u));
+            for (uint32_t i = 0u; i < span; ++i)
+            {
+                const uint32_t o = offset + i * 3u;
+                const uint32_t value = static_cast<uint32_t>(data[o]) |
+                                       (static_cast<uint32_t>(data[o + 1u]) << 8u) |
+                                       (static_cast<uint32_t>(data[o + 2u]) << 16u);
+                GSMem::PixelStorageTraits<GSMem::C24>::Write(GSMem::PageTableC32, m_vram, dbp, dbw, x + i, y, value);
+            }
+            offset += span * 3u;
+            copied += span;
+            x += span;
+            if (x >= maxX) { x = dsax; ++y; }
         }
-        case GS_PSM_T8:
-        case GS_PSM_T8H:
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);
-            advancePixel(1u);
-            break;
-        case GS_PSM_T4:
-        case GS_PSM_T4HL:
-        case GS_PSM_T4HH:
+        break;
+    case GS_PSM_Z24:
+        while (offset + 3u <= sizeBytes && copied < totalPixels)
+        {
+            const uint32_t span = std::min(maxX - x, std::min(totalPixels - copied, (sizeBytes - offset) / 3u));
+            for (uint32_t i = 0u; i < span; ++i)
+            {
+                const uint32_t o = offset + i * 3u;
+                const uint32_t value = static_cast<uint32_t>(data[o]) |
+                                       (static_cast<uint32_t>(data[o + 1u]) << 8u) |
+                                       (static_cast<uint32_t>(data[o + 2u]) << 16u);
+                GSMem::PixelStorageTraits<GSMem::Z24>::Write(GSMem::PageTableZ32, m_vram, dbp, dbw, x + i, y, value);
+            }
+            offset += span * 3u;
+            copied += span;
+            x += span;
+            if (x >= maxX) { x = dsax; ++y; }
+        }
+        break;
+    case GS_PSM_CT16:
+    case GS_PSM_CT16S:
+    case GS_PSM_Z16:
+    case GS_PSM_Z16S:
+        while (offset + 2u <= sizeBytes && copied < totalPixels)
+        {
+            const uint32_t span = std::min(maxX - x, std::min(totalPixels - copied, (sizeBytes - offset) >> 1u));
+            if (dpsm == GS_PSM_CT16)
+            {
+                for (uint32_t i = 0u; i < span; ++i) { uint16_t v; std::memcpy(&v, data + offset + (i << 1u), 2u); GSMem::PixelStorageTraits<GSMem::C16>::Write(GSMem::PageTableC16, m_vram, dbp, dbw, x + i, y, v); }
+            }
+            else if (dpsm == GS_PSM_CT16S)
+            {
+                for (uint32_t i = 0u; i < span; ++i) { uint16_t v; std::memcpy(&v, data + offset + (i << 1u), 2u); GSMem::PixelStorageTraits<GSMem::C16S>::Write(GSMem::PageTableC16S, m_vram, dbp, dbw, x + i, y, v); }
+            }
+            else if (dpsm == GS_PSM_Z16)
+            {
+                for (uint32_t i = 0u; i < span; ++i) { uint16_t v; std::memcpy(&v, data + offset + (i << 1u), 2u); GSMem::PixelStorageTraits<GSMem::Z16>::Write(GSMem::PageTableZ16, m_vram, dbp, dbw, x + i, y, v); }
+            }
+            else
+            {
+                for (uint32_t i = 0u; i < span; ++i) { uint16_t v; std::memcpy(&v, data + offset + (i << 1u), 2u); GSMem::PixelStorageTraits<GSMem::Z16S>::Write(GSMem::PageTableZ16S, m_vram, dbp, dbw, x + i, y, v); }
+            }
+            offset += span << 1u;
+            copied += span;
+            x += span;
+            if (x >= maxX) { x = dsax; ++y; }
+        }
+        break;
+    case GS_PSM_T8:
+        while (offset < sizeBytes && copied < totalPixels)
+        {
+            const uint32_t span = std::min(maxX - x, std::min(totalPixels - copied, sizeBytes - offset));
+            for (uint32_t i = 0u; i < span; ++i)
+                GSMem::PixelStorageTraits<GSMem::P8>::Write(GSMem::PageTableP8, m_vram, dbp, dbw, x + i, y, data[offset + i]);
+            offset += span;
+            copied += span;
+            x += span;
+            if (x >= maxX) { x = dsax; ++y; }
+        }
+        break;
+    case GS_PSM_T8H:
+        while (offset < sizeBytes && copied < totalPixels)
+        {
+            const uint32_t span = std::min(maxX - x, std::min(totalPixels - copied, sizeBytes - offset));
+            for (uint32_t i = 0u; i < span; ++i)
+                GSMem::PixelStorageTraits<GSMem::P8H>::Write(GSMem::PageTableC32, m_vram, dbp, dbw, x + i, y, data[offset + i]);
+            offset += span;
+            copied += span;
+            x += span;
+            if (x >= maxX) { x = dsax; ++y; }
+        }
+        break;
+    case GS_PSM_T4:
+    case GS_PSM_T4HL:
+    case GS_PSM_T4HH:
+        while (offset < sizeBytes && copied < totalPixels)
         {
             const uint8_t packed = data[offset++];
-            const uint32_t firstPixel = m_transferState.copiedPixels;
-            WriteVramUnlocked(dpsm, dbp, dbw,
-                              dsax + (firstPixel % rrw),
-                              m_transfer.trxpos.dsay + (firstPixel / rrw),
-                              packed & 0x0Fu);
-            if (firstPixel + 1u < m_transferState.totalPixels)
+            if (dpsm == GS_PSM_T4)
+                GSMem::PixelStorageTraits<GSMem::P4>::Write(GSMem::PageTableP4, m_vram, dbp, dbw, x, y, packed & 0x0Fu);
+            else if (dpsm == GS_PSM_T4HL)
+                GSMem::PixelStorageTraits<GSMem::P4HL>::Write(GSMem::PageTableC32, m_vram, dbp, dbw, x, y, packed & 0x0Fu);
+            else
+                GSMem::PixelStorageTraits<GSMem::P4HH>::Write(GSMem::PageTableC32, m_vram, dbp, dbw, x, y, packed & 0x0Fu);
+            ++copied;
+            if (++x >= maxX) { x = dsax; ++y; }
+            if (copied < totalPixels)
             {
-                const uint32_t secondPixel = firstPixel + 1u;
-                WriteVramUnlocked(dpsm, dbp, dbw,
-                                  dsax + (secondPixel % rrw),
-                                  m_transfer.trxpos.dsay + (secondPixel / rrw),
-                                  (packed >> 4u) & 0x0Fu);
+                if (dpsm == GS_PSM_T4)
+                    GSMem::PixelStorageTraits<GSMem::P4>::Write(GSMem::PageTableP4, m_vram, dbp, dbw, x, y, (packed >> 4u) & 0x0Fu);
+                else if (dpsm == GS_PSM_T4HL)
+                    GSMem::PixelStorageTraits<GSMem::P4HL>::Write(GSMem::PageTableC32, m_vram, dbp, dbw, x, y, (packed >> 4u) & 0x0Fu);
+                else
+                    GSMem::PixelStorageTraits<GSMem::P4HH>::Write(GSMem::PageTableC32, m_vram, dbp, dbw, x, y, (packed >> 4u) & 0x0Fu);
+                ++copied;
+                if (++x >= maxX) { x = dsax; ++y; }
             }
-            advancePixel(std::min<uint32_t>(2u, m_transferState.totalPixels - firstPixel));
-            break;
         }
-        default:
-            m_texturePageCache.Invalidate();
-            return;
+        break;
+    default:
+        m_texturePageCache.Invalidate();
+        return;
+    }
+
+    commitState();
+    m_texturePageCache.Invalidate();
+    if (s_upProf)
+    {
+        const auto ut1 = std::chrono::steady_clock::now();
+        s_upNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(ut1 - ut0).count());
+        ++s_upCalls;
+        s_upBytes += sizeBytes;
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(ut1 - s_upLast).count() >= 1000)
+        {
+            std::cout << "[prof:upload] ms=" << (s_upNs / 1e6) << " calls=" << s_upCalls
+                      << " MB=" << (s_upBytes / 1048576.0) << std::endl;
+            s_upNs = 0; s_upCalls = 0; s_upBytes = 0; s_upLast = ut1;
         }
     }
-    m_texturePageCache.Invalidate();
 }
 
 void GSCpuBackend::PerformLocalToLocalTransfer()
