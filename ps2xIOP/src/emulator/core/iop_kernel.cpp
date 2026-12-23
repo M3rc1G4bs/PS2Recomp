@@ -4,11 +4,24 @@
 #include "../iop_emulator_const.h"
 
 #include <algorithm>
+#include <unordered_map>
 
 namespace ps2x::iop::detail
 {
     namespace
     {
+        struct RoundRobinState
+        {
+            uint64_t nextOrder = 1u;
+            std::unordered_map<int, uint64_t> lastRunOrder;
+        };
+
+        std::unordered_map<const IopKernel *, RoundRobinState> &roundRobinStates()
+        {
+            static std::unordered_map<const IopKernel *, RoundRobinState> states;
+            return states;
+        }
+
         uint32_t alignUp(uint32_t value, uint32_t alignment)
         {
             if (alignment <= 1u)
@@ -32,6 +45,7 @@ namespace ps2x::iop::detail
         m_nextSemaphoreId = 1;
         m_nextEventFlagId = 1;
         m_currentThread = nullptr;
+        roundRobinStates().erase(this);
     }
 
     bool IopKernel::dispatchThreadImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
@@ -77,6 +91,8 @@ namespace ps2x::iop::detail
             if (it->second.stackBase != 0u)
                 (void)m_memory.freeAllocation(it->second.stackBase);
             m_threads.erase(it);
+            if (const auto rrIt = roundRobinStates().find(this); rrIt != roundRobinStates().end())
+                rrIt->second.lastRunOrder.erase(id);
             setV0(0);
             return true;
         }
@@ -677,18 +693,32 @@ namespace ps2x::iop::detail
                 thread.state = IopThreadState::Ready;
         }
 
+        auto &rr = roundRobinStates()[this];
+        const auto getOrder = [&rr](int threadId) -> uint64_t
+        {
+            const auto it = rr.lastRunOrder.find(threadId);
+            return it != rr.lastRunOrder.end() ? it->second : 0u;
+        };
+
         IopThread *next = nullptr;
+        uint64_t nextOrder = 0u;
         for (auto &[id, thread] : m_threads)
         {
             if (thread.state != IopThreadState::Ready)
                 continue;
+            const uint64_t order = getOrder(thread.id);
             if (next == nullptr || thread.priority < next->priority ||
-                (thread.priority == next->priority && thread.id < next->id))
+                (thread.priority == next->priority &&
+                 (order < nextOrder || (order == nextOrder && thread.id < next->id))))
+            {
                 next = &thread;
+                nextOrder = order;
+            }
         }
         if (next == nullptr)
             return nullptr;
 
+        rr.lastRunOrder[next->id] = rr.nextOrder++;
         m_currentThread = next;
         next->state = IopThreadState::Running;
         next->cpu.stopped = false;
@@ -728,6 +758,8 @@ namespace ps2x::iop::detail
             }
             if (thread->second.stackBase != 0u)
                 (void)m_memory.freeAllocation(thread->second.stackBase);
+            if (const auto rrIt = roundRobinStates().find(this); rrIt != roundRobinStates().end())
+                rrIt->second.lastRunOrder.erase(thread->first);
             thread = m_threads.erase(thread);
         }
     }

@@ -1,8 +1,6 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
-#include <iostream>
 
 GifArbiter::GifArbiter(ProcessPacketFn processFn)
     : m_processFn(std::move(processFn))
@@ -59,32 +57,6 @@ void GifArbiter::drain()
         auto &pkt = m_queue[i];
         if (!pkt.data.empty())
         {
-            static int s_arbLog = 0;
-            if (s_arbLog < 8 && pkt.data.size() >= 64u)
-            {
-                uint32_t hits = 0u;
-                for (size_t off = 16u; off + 8u <= pkt.data.size(); off += 8u)
-                {
-                    uint16_t xw = 0;
-                    std::memcpy(&xw, pkt.data.data() + off, sizeof(xw));
-                    if (xw >= 38194u && xw <= 38202u)
-                        ++hits;
-                }
-                if (hits >= 5u)
-                {
-                    ++s_arbLog;
-                    std::cout << "[gif-arb:9536] path=" << static_cast<int>(pkt.pathId)
-                              << " size=" << pkt.data.size() << " hits=" << hits << "\n";
-                    if (s_arbLog == 1)
-                    {
-                        if (FILE *fp = std::fopen("D:/american_wasteland_recomp/logs/path2_pkt.bin", "wb"))
-                        {
-                            std::fwrite(pkt.data.data(), 1, pkt.data.size(), fp);
-                            std::fclose(fp);
-                        }
-                    }
-                }
-            }
             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
         }
     }

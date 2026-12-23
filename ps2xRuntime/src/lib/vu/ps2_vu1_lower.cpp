@@ -275,7 +275,13 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         int16_t imm = IMM11(instr);
         uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
         if (it != 0)
-            m_state.vi[it] = (int32_t)((m_state.pc + 16) / 8);
+        {
+            const uint32_t delaySlotPc =
+                (m_state.branchPending && m_state.branchDelay == 0u)
+                    ? (m_state.branchTarget & pcMask)
+                    : ((m_state.pc + 8u) & pcMask);
+            m_state.vi[it] = static_cast<int32_t>(((delaySlotPc + 8u) & pcMask) / 8u);
+        }
         m_state.branchPending = true;
         m_state.branchTarget = target;
         m_state.branchDelay = 1;
@@ -296,7 +302,13 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         uint8_t is = VIS(instr);
         uint32_t target = ((uint32_t)(uint16_t)readBranchVi(is) * 8u) & pcMask;
         if (it != 0)
-            m_state.vi[it] = (int32_t)((m_state.pc + 16) / 8);
+        {
+            const uint32_t delaySlotPc =
+                (m_state.branchPending && m_state.branchDelay == 0u)
+                    ? (m_state.branchTarget & pcMask)
+                    : ((m_state.pc + 8u) & pcMask);
+            m_state.vi[it] = static_cast<int32_t>(((delaySlotPc + 8u) & pcMask) / 8u);
+        }
         m_state.branchPending = true;
         m_state.branchTarget = target;
         m_state.branchDelay = 1;

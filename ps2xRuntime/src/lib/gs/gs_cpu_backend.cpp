@@ -12,7 +12,9 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -613,6 +615,11 @@ namespace
         bool clutPredecoded = false;
         const uint32_t *predecodedClut = nullptr;
         const uint32_t *linearPixels = nullptr;
+        int linX0 = 0;
+        int linY0 = 0;
+        int linW = 0;
+        int linH = 0;
+        bool linearCoversAll = false;
         std::shared_ptr<const std::vector<uint32_t>> linearOwner;
 
         inline uint32_t lookupClutFast(uint8_t index) const
@@ -648,9 +655,11 @@ namespace
         {
             if (linearPixels)
             {
-                const int cx = std::clamp(su, 0, texW - 1);
-                const int cy = std::clamp(sv, 0, texH - 1);
-                return linearPixels[static_cast<size_t>(cy) * static_cast<size_t>(texW) + static_cast<size_t>(cx)];
+                const int cx = std::clamp(su, 0, texW - 1) - linX0;
+                const int cy = std::clamp(sv, 0, texH - 1) - linY0;
+                if (static_cast<unsigned>(cx) < static_cast<unsigned>(linW) &&
+                    static_cast<unsigned>(cy) < static_cast<unsigned>(linH))
+                    return linearPixels[static_cast<size_t>(cy) * static_cast<size_t>(linW) + static_cast<size_t>(cx)];
             }
             const uint32_t out = readVramFast(psm, vram, tbp0, tbw, static_cast<uint32_t>(su), static_cast<uint32_t>(sv));
             if (isIndexed)
@@ -683,14 +692,20 @@ namespace
 
             if (linearPixels)
             {
-                const int cx0 = std::clamp(wu0, 0, texW - 1);
-                const int cx1 = std::clamp(wu1, 0, texW - 1);
-                const int cy0 = std::clamp(wv0, 0, texH - 1);
-                const int cy1 = std::clamp(wv1, 0, texH - 1);
-                const size_t stride = static_cast<size_t>(texW);
-                const uint32_t *row0 = linearPixels + static_cast<size_t>(cy0) * stride;
-                const uint32_t *row1 = linearPixels + static_cast<size_t>(cy1) * stride;
-                return bilinearLerp8888(row0[cx0], row0[cx1], row1[cx0], row1[cx1], ifx, ify);
+                const int cx0 = std::clamp(wu0, 0, texW - 1) - linX0;
+                const int cx1 = std::clamp(wu1, 0, texW - 1) - linX0;
+                const int cy0 = std::clamp(wv0, 0, texH - 1) - linY0;
+                const int cy1 = std::clamp(wv1, 0, texH - 1) - linY0;
+                const unsigned uW = static_cast<unsigned>(linW);
+                const unsigned uH = static_cast<unsigned>(linH);
+                if (static_cast<unsigned>(cx0) < uW && static_cast<unsigned>(cx1) < uW &&
+                    static_cast<unsigned>(cy0) < uH && static_cast<unsigned>(cy1) < uH)
+                {
+                    const size_t stride = static_cast<size_t>(linW);
+                    const uint32_t *row0 = linearPixels + static_cast<size_t>(cy0) * stride;
+                    const uint32_t *row1 = linearPixels + static_cast<size_t>(cy1) * stride;
+                    return bilinearLerp8888(row0[cx0], row0[cx1], row1[cx0], row1[cx1], ifx, ify);
+                }
             }
             const uint32_t c00 = sampleWrapped(wu0, wv0);
             const uint32_t c10 = sampleWrapped(wu1, wv0);
@@ -705,8 +720,12 @@ namespace
     public:
         SpriteWorkerPool()
         {
+#if defined(PLATFORM_SWITCH) || defined(__SWITCH__)
+            const uint32_t count = 2u;
+#else
             const uint32_t hw = std::thread::hardware_concurrency();
             const uint32_t count = (hw > 2u) ? std::min<uint32_t>(7u, hw - 1u) : 0u;
+#endif
             m_workerCount = static_cast<int>(count);
             for (uint32_t i = 0u; i < count; ++i)
             {
@@ -719,7 +738,12 @@ namespace
                         uint64_t curGen = m_gen.load(std::memory_order_acquire);
                         if (curGen == seenGen && !m_stop.load(std::memory_order_acquire))
                         {
-                            for (int spin = 0; spin < 24576; ++spin)
+#if defined(PLATFORM_SWITCH) || defined(__SWITCH__)
+                            constexpr int kWorkerSpinIters = 2048;
+#else
+                            constexpr int kWorkerSpinIters = 24576;
+#endif
+                            for (int spin = 0; spin < kWorkerSpinIters; ++spin)
                             {
                                 PS2_CPU_RELAX();
                                 curGen = m_gen.load(std::memory_order_acquire);
@@ -852,9 +876,18 @@ namespace
         {
             if (m_remaining.load(std::memory_order_acquire) != 0)
             {
-                for (int spin = 0; spin < 49152; ++spin)
+#if defined(PLATFORM_SWITCH) || defined(__SWITCH__)
+                constexpr int kWaitDoneSpinIters = 4096;
+#else
+                constexpr int kWaitDoneSpinIters = 49152;
+#endif
+                for (int spin = 0; spin < kWaitDoneSpinIters; ++spin)
                 {
                     PS2_CPU_RELAX();
+#if defined(PLATFORM_SWITCH) || defined(__SWITCH__)
+                    if ((spin & 255) == 255)
+                        std::this_thread::yield();
+#endif
                     if (m_remaining.load(std::memory_order_acquire) == 0)
                         return;
                 }
@@ -947,12 +980,14 @@ namespace
             uint32_t pageW = 64u, pageH = 32u;
             getPageExtentForPsm(psm, pageW, pageH);
             const uint32_t basePage = bp >> 5;
-            const uint32_t rowStride = (bw * 64u) / pageW;
+            const bool subPageOffset = (bp & 31u) != 0u;
+            const uint32_t rowStride = std::max<uint32_t>(1u, (bw * 64u) / pageW);
             const uint32_t c0 = x0 / pageW;
             const uint32_t c1 = x1 / pageW;
             const uint32_t r0 = y0 / pageH;
             const uint32_t r1 = y1 / pageH;
-            if ((r1 - r0 + 1u) * (c1 - c0 + 1u) >= 512u)
+            const uint32_t pageCols = (c1 - c0 + 1u) + (subPageOffset ? 1u : 0u);
+            if ((r1 - r0 + 1u) * pageCols >= 512u)
             {
                 m.w.fill(~0ull);
                 return m;
@@ -961,29 +996,90 @@ namespace
             {
                 const uint32_t rowBase = basePage + r * rowStride;
                 for (uint32_t c = c0; c <= c1; ++c)
+                {
                     m.setPage(rowBase + c);
+                    if (subPageOffset)
+                        m.setPage(rowBase + c + 1u);
+                }
             }
             return m;
         }
     };
+
+    struct TexSampleRect
+    {
+        uint32_t x0 = 0u;
+        uint32_t y0 = 0u;
+        uint32_t x1 = 0u;
+        uint32_t y1 = 0u;
+    };
+
+    TexSampleRect computeTexSampleBounds(uint64_t clamp, int texW, int texH,
+                                         float uMin, float uMax, float vMin, float vMax,
+                                         bool linearFilter, float extraPad,
+                                         bool allowRepeatInteriorClamp = false)
+    {
+        const int tw = std::max(1, texW);
+        const int th = std::max(1, texH);
+        auto axis = [linearFilter, extraPad, allowRepeatInteriorClamp](uint32_t mode, uint32_t rmin, uint32_t rmax,
+                                                                       float lo, float hi, int size,
+                                                                       uint32_t &outLo, uint32_t &outHi)
+        {
+            const uint32_t last = static_cast<uint32_t>(size - 1);
+            outLo = 0u;
+            outHi = last;
+            if (mode == 3u)
+            {
+                // REGION_REPEAT: coord = (c & rmin) | rmax  ->  always within [rmax, rmin | rmax].
+                outLo = std::min(rmax, last);
+                outHi = std::min(rmin | rmax, last);
+                return;
+            }
+            if (!(lo == lo) || !(hi == hi))
+                return;
+            const float flo = (linearFilter ? std::floor(lo - 0.5f) : std::floor(lo)) - extraPad;
+            const float fhi = (linearFilter ? (std::floor(hi - 0.5f + 1.0e-3f) + 1.0f) : std::floor(hi + 1.0e-3f)) + extraPad;
+            if (mode == 0u && !allowRepeatInteriorClamp && (flo < 0.0f || fhi > static_cast<float>(last)))
+                return;
+            float bLo = 0.0f, bHi = static_cast<float>(last);
+            if (mode == 2u)
+            {
+                bLo = static_cast<float>(std::min(rmin, last));
+                bHi = static_cast<float>(std::min(std::max(rmin, rmax), last));
+            }
+            outLo = static_cast<uint32_t>(std::clamp(flo, bLo, bHi));
+            outHi = static_cast<uint32_t>(std::clamp(fhi, bLo, bHi));
+        };
+        TexSampleRect rect{};
+        axis(static_cast<uint32_t>(clamp & 0x3u),
+             static_cast<uint32_t>((clamp >> 4) & 0x3FFu), static_cast<uint32_t>((clamp >> 14) & 0x3FFu),
+             uMin, uMax, tw, rect.x0, rect.x1);
+        axis(static_cast<uint32_t>((clamp >> 2) & 0x3u),
+             static_cast<uint32_t>((clamp >> 24) & 0x3FFu), static_cast<uint32_t>((clamp >> 34) & 0x3FFu),
+             vMin, vMax, th, rect.y0, rect.y1);
+        return rect;
+    }
 
     template <GSMem::PixelStorageMode Mode, typename PageTableT>
     void decodeLinearDirect(const PageTableT &pt,
                             const uint8_t *vram,
                             uint32_t tbp0,
                             uint32_t tbw,
-                            int texW,
-                            int texH,
+                            uint32_t x0,
+                            uint32_t y0,
+                            int decW,
+                            int decH,
                             const GSTexaReg &texa,
                             uint8_t psm,
                             uint32_t *dst)
     {
-        for (int y = 0; y < texH; ++y)
+        for (int y = 0; y < decH; ++y)
         {
-            uint32_t *row = dst + static_cast<size_t>(y) * static_cast<size_t>(texW);
-            for (int x = 0; x < texW; ++x)
+            uint32_t *row = dst + static_cast<size_t>(y) * static_cast<size_t>(decW);
+            const uint32_t vy = y0 + static_cast<uint32_t>(y);
+            for (int x = 0; x < decW; ++x)
             {
-                const uint32_t out = GSMem::PixelStorageTraits<Mode>::Read(pt, vram, tbp0, tbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+                const uint32_t out = GSMem::PixelStorageTraits<Mode>::Read(pt, vram, tbp0, tbw, x0 + static_cast<uint32_t>(x), vy);
                 if constexpr (Mode == GSMem::C16 || Mode == GSMem::C16S || Mode == GSMem::Z16 || Mode == GSMem::Z16S)
                     row[x] = applyTexa(texa, psm, Rgba5551ToRgba8888(static_cast<uint16_t>(out)));
                 else
@@ -997,17 +1093,20 @@ namespace
                              const uint8_t *vram,
                              uint32_t tbp0,
                              uint32_t tbw,
-                             int texW,
-                             int texH,
+                             uint32_t x0,
+                             uint32_t y0,
+                             int decW,
+                             int decH,
                              const uint32_t *clut,
                              uint32_t *dst)
     {
-        for (int y = 0; y < texH; ++y)
+        for (int y = 0; y < decH; ++y)
         {
-            uint32_t *row = dst + static_cast<size_t>(y) * static_cast<size_t>(texW);
-            for (int x = 0; x < texW; ++x)
+            uint32_t *row = dst + static_cast<size_t>(y) * static_cast<size_t>(decW);
+            const uint32_t vy = y0 + static_cast<uint32_t>(y);
+            for (int x = 0; x < decW; ++x)
             {
-                const uint32_t idx = GSMem::PixelStorageTraits<Mode>::Read(pt, vram, tbp0, tbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+                const uint32_t idx = GSMem::PixelStorageTraits<Mode>::Read(pt, vram, tbp0, tbw, x0 + static_cast<uint32_t>(x), vy);
                 row[x] = clut[static_cast<uint8_t>(idx)];
             }
         }
@@ -1042,8 +1141,10 @@ namespace
             uint32_t tbp0 = 0;
             uint32_t tbw = 0;
             uint32_t psm = 0;
-            uint32_t texW = 0;
-            uint32_t texH = 0;
+            uint32_t subX0 = 0;
+            uint32_t subY0 = 0;
+            uint32_t subW = 0;
+            uint32_t subH = 0;
             uint32_t texaPacked = 0;
             uint32_t cpsm = 0;
             uint32_t csm = 0;
@@ -1052,7 +1153,8 @@ namespace
             bool operator==(const Key &o) const
             {
                 return tbp0 == o.tbp0 && tbw == o.tbw && psm == o.psm &&
-                       texW == o.texW && texH == o.texH && texaPacked == o.texaPacked &&
+                       subX0 == o.subX0 && subY0 == o.subY0 &&
+                       subW == o.subW && subH == o.subH && texaPacked == o.texaPacked &&
                        cpsm == o.cpsm && csm == o.csm && csa == o.csa && clutGen == o.clutGen;
             }
         };
@@ -1070,12 +1172,22 @@ namespace
                 mix(k.tbp0);
                 mix(k.tbw);
                 mix(k.psm);
-                mix((k.texW << 16) | k.texH);
+                mix((k.subX0 << 16) | k.subY0);
+                mix((k.subW << 16) | k.subH);
                 mix(k.texaPacked);
                 mix(k.cpsm ^ (k.csm << 8) ^ (k.csa << 16));
                 mix(k.clutGen);
                 return static_cast<size_t>(h);
             }
+        };
+
+        struct AcquireResult
+        {
+            std::shared_ptr<const std::vector<uint32_t>> pixels;
+            int x0 = 0;
+            int y0 = 0;
+            int w = 0;
+            int h = 0;
         };
 
         struct Entry
@@ -1223,38 +1335,115 @@ namespace
             invalidateMask(m_lastFbMask);
         }
 
-        std::shared_ptr<const std::vector<uint32_t>> acquire(const uint8_t *vram,
-                                                             const GSTex0Reg &tex,
-                                                             const GSTexaReg &texa,
-                                                             int texW,
-                                                             int texH,
-                                                             bool isIndexed,
-                                                             const std::array<uint16_t, 512> &rawClut,
-                                                             uint64_t primArea)
+        AcquireResult acquire(const uint8_t *vram,
+                              const GSTex0Reg &tex,
+                              const GSTexaReg &texa,
+                              int texW,
+                              int texH,
+                              bool isIndexed,
+                              const std::array<uint16_t, 512> &rawClut,
+                              uint64_t primArea,
+                              const TexSampleRect *sampleRect = nullptr,
+                              bool selfOverlap = false)
         {
             if (!vram || texW <= 0 || texH <= 0)
-                return nullptr;
-            const size_t area = static_cast<size_t>(texW) * static_cast<size_t>(texH);
-            if (area > 524288u)
+                return {};
+            const uint32_t lastX = static_cast<uint32_t>(texW - 1);
+            const uint32_t lastY = static_cast<uint32_t>(texH - 1);
+            uint32_t rx0 = 0u, ry0 = 0u, rx1 = lastX, ry1 = lastY;
+            const size_t fullArea = static_cast<size_t>(texW) * static_cast<size_t>(texH);
+            bool isSubRect = false;
+
+            if (fullArea > 524288u)
             {
-                g_perfStats.ltcBigSkip.fetch_add(1u, std::memory_order_relaxed);
-                static uint32_t s_bigDbg = 0;
-                if (g_perfStats.gsPrim.load(std::memory_order_relaxed) >= 200000u && s_bigDbg < 8u)
+                if (!sampleRect)
                 {
-                    ++s_bigDbg;
-                    std::cout << "[ltc:big] tbp0=" << tex.tbp0 << " tbw=" << static_cast<uint32_t>(tex.tbw)
-                              << " psm=0x" << std::hex << static_cast<uint32_t>(tex.psm) << std::dec
-                              << " size=" << texW << "x" << texH << " primArea=" << primArea << std::endl;
+                    g_perfStats.ltcBigSkip.fetch_add(1u, std::memory_order_relaxed);
+                    return {};
                 }
-                return nullptr;
+                const uint32_t ex0 = std::min(sampleRect->x0, lastX);
+                const uint32_t ey0 = std::min(sampleRect->y0, lastY);
+                const uint32_t ex1 = std::min(sampleRect->x1, lastX);
+                const uint32_t ey1 = std::min(sampleRect->y1, lastY);
+                if (ex1 < ex0 || ey1 < ey0)
+                    return {};
+                const size_t exactArea = static_cast<size_t>(ex1 - ex0 + 1u) * static_cast<size_t>(ey1 - ey0 + 1u);
+                if (exactArea > 524288u)
+                {
+                    g_perfStats.ltcBigSkip.fetch_add(1u, std::memory_order_relaxed);
+                    static uint32_t s_bigDbg = 0;
+                    if (g_perfStats.gsPrim.load(std::memory_order_relaxed) >= 200000u && s_bigDbg < 8u)
+                    {
+                        ++s_bigDbg;
+                        std::cout << "[ltc:big] tbp0=" << tex.tbp0 << " tbw=" << static_cast<uint32_t>(tex.tbw)
+                                  << " psm=0x" << std::hex << static_cast<uint32_t>(tex.psm) << std::dec
+                                  << " size=" << texW << "x" << texH << " primArea=" << primArea << std::endl;
+                    }
+                    return {};
+                }
+                if (selfOverlap)
+                {
+                    rx0 = ex0;
+                    ry0 = ey0;
+                    rx1 = ex1;
+                    ry1 = ey1;
+                }
+                else
+                {
+                    const uint32_t ax0 = ex0 & ~63u;
+                    const uint32_t ay0 = ey0 & ~63u;
+                    const uint32_t ax1 = std::min(lastX, ex1 | 63u);
+                    const uint32_t ay1 = std::min(lastY, ey1 | 63u);
+                    const size_t alignedArea = static_cast<size_t>(ax1 - ax0 + 1u) * static_cast<size_t>(ay1 - ay0 + 1u);
+                    if (alignedArea <= 524288u && alignedArea <= std::max<size_t>(exactArea * 2u, 4096u))
+                    {
+                        rx0 = ax0;
+                        ry0 = ay0;
+                        rx1 = ax1;
+                        ry1 = ay1;
+                    }
+                    else
+                    {
+                        rx0 = ex0;
+                        ry0 = ey0;
+                        rx1 = ex1;
+                        ry1 = ey1;
+                    }
+                }
+                isSubRect = !(rx0 == 0u && ry0 == 0u && rx1 == lastX && ry1 == lastY);
             }
+            else if (selfOverlap && sampleRect)
+            {
+                const uint32_t ex0 = std::min(sampleRect->x0, lastX);
+                const uint32_t ey0 = std::min(sampleRect->y0, lastY);
+                const uint32_t ex1 = std::min(sampleRect->x1, lastX);
+                const uint32_t ey1 = std::min(sampleRect->y1, lastY);
+                if (ex1 >= ex0 && ey1 >= ey0)
+                {
+                    const size_t exactArea = static_cast<size_t>(ex1 - ex0 + 1u) * static_cast<size_t>(ey1 - ey0 + 1u);
+                    if (exactArea * 2u < fullArea)
+                    {
+                        rx0 = ex0;
+                        ry0 = ey0;
+                        rx1 = ex1;
+                        ry1 = ey1;
+                        isSubRect = true;
+                    }
+                }
+            }
+
+            const int decW = static_cast<int>(rx1 - rx0 + 1u);
+            const int decH = static_cast<int>(ry1 - ry0 + 1u);
+            const size_t area = static_cast<size_t>(decW) * static_cast<size_t>(decH);
 
             Key key{};
             key.tbp0 = tex.tbp0;
             key.tbw = tex.tbw;
             key.psm = tex.psm;
-            key.texW = static_cast<uint32_t>(texW);
-            key.texH = static_cast<uint32_t>(texH);
+            key.subX0 = rx0;
+            key.subY0 = ry0;
+            key.subW = static_cast<uint32_t>(decW);
+            key.subH = static_cast<uint32_t>(decH);
             key.texaPacked = static_cast<uint32_t>(texa.ta0) |
                              (static_cast<uint32_t>(texa.aem & 1u) << 8u) |
                              (static_cast<uint32_t>(texa.ta1) << 16u);
@@ -1298,37 +1487,41 @@ namespace
             {
                 it->second.lastUse = ++m_useClock;
                 g_perfStats.ltcHits.fetch_add(1u, std::memory_order_relaxed);
-                return it->second.pixels;
+                return AcquireResult{it->second.pixels, static_cast<int>(rx0), static_cast<int>(ry0), decW, decH};
             }
 
-            const PageMask512 pages = PageMask512::fromRect(tex.psm, tex.tbp0, tex.tbw, 0u, 0u, static_cast<uint32_t>(texW - 1), static_cast<uint32_t>(texH - 1));
-            const uint32_t minHits = (area > 65536u) ? 3u : 2u;
-            const uint64_t minArea = (area <= 16384u) ? (area / 4u) : ((area <= 65536u) ? (area / 2u) : static_cast<uint64_t>(area));
-            auto wit = m_warm.end();
-            for (auto p = m_warm.begin(); p != m_warm.end(); ++p)
+            const PageMask512 pages = PageMask512::fromRect(tex.psm, tex.tbp0, tex.tbw, rx0, ry0, rx1, ry1);
+            const bool immediateDecode = selfOverlap || (isSubRect && primArea >= (area / 2u));
+            if (!immediateDecode)
             {
-                if (p->key == key)
+                const uint32_t minHits = (area > 65536u) ? 3u : 2u;
+                const uint64_t minArea = (area <= 16384u) ? (area / 4u) : ((area <= 65536u) ? (area / 2u) : static_cast<uint64_t>(area));
+                auto wit = m_warm.end();
+                for (auto p = m_warm.begin(); p != m_warm.end(); ++p)
                 {
-                    wit = p;
-                    break;
+                    if (p->key == key)
+                    {
+                        wit = p;
+                        break;
+                    }
                 }
+                if (wit == m_warm.end())
+                {
+                    if (m_warm.size() >= 32u)
+                        m_warm.erase(m_warm.begin());
+                    m_warm.push_back(WarmEntry{key, pages, clutSliceMask, 1u, primArea});
+                    g_perfStats.ltcWarmSkip.fetch_add(1u, std::memory_order_relaxed);
+                    return {};
+                }
+                ++wit->hits;
+                wit->accumArea += primArea;
+                if (wit->hits < minHits || wit->accumArea < minArea)
+                {
+                    g_perfStats.ltcWarmSkip.fetch_add(1u, std::memory_order_relaxed);
+                    return {};
+                }
+                m_warm.erase(wit);
             }
-            if (wit == m_warm.end())
-            {
-                if (m_warm.size() >= 32u)
-                    m_warm.erase(m_warm.begin());
-                m_warm.push_back(WarmEntry{key, pages, clutSliceMask, 1u, primArea});
-                g_perfStats.ltcWarmSkip.fetch_add(1u, std::memory_order_relaxed);
-                return nullptr;
-            }
-            ++wit->hits;
-            wit->accumArea += primArea;
-            if (wit->hits < minHits || wit->accumArea < minArea)
-            {
-                g_perfStats.ltcWarmSkip.fetch_add(1u, std::memory_order_relaxed);
-                return nullptr;
-            }
-            m_warm.erase(wit);
 
             std::array<uint32_t, 256> localClut{};
             if (isIndexed)
@@ -1378,46 +1571,46 @@ namespace
             switch (tex.psm)
             {
             case GS_PSM_CT32:
-                decodeLinearDirect<GSMem::C32>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                decodeLinearDirect<GSMem::C32>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, texa, tex.psm, dst);
                 break;
             case GS_PSM_CT24:
-                decodeLinearDirect<GSMem::C24>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                decodeLinearDirect<GSMem::C24>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, texa, tex.psm, dst);
                 break;
             case GS_PSM_CT16:
-                decodeLinearDirect<GSMem::C16>(GSMem::PageTableC16, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                decodeLinearDirect<GSMem::C16>(GSMem::PageTableC16, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, texa, tex.psm, dst);
                 break;
             case GS_PSM_CT16S:
-                decodeLinearDirect<GSMem::C16S>(GSMem::PageTableC16S, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                decodeLinearDirect<GSMem::C16S>(GSMem::PageTableC16S, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, texa, tex.psm, dst);
                 break;
             case GS_PSM_Z32:
-                decodeLinearDirect<GSMem::Z32>(GSMem::PageTableZ32, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                decodeLinearDirect<GSMem::Z32>(GSMem::PageTableZ32, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, texa, tex.psm, dst);
                 break;
             case GS_PSM_Z24:
-                decodeLinearDirect<GSMem::Z24>(GSMem::PageTableZ32, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                decodeLinearDirect<GSMem::Z24>(GSMem::PageTableZ32, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, texa, tex.psm, dst);
                 break;
             case GS_PSM_Z16:
-                decodeLinearDirect<GSMem::Z16>(GSMem::PageTableZ16, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                decodeLinearDirect<GSMem::Z16>(GSMem::PageTableZ16, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, texa, tex.psm, dst);
                 break;
             case GS_PSM_Z16S:
-                decodeLinearDirect<GSMem::Z16S>(GSMem::PageTableZ16S, vram, tex.tbp0, tex.tbw, texW, texH, texa, tex.psm, dst);
+                decodeLinearDirect<GSMem::Z16S>(GSMem::PageTableZ16S, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, texa, tex.psm, dst);
                 break;
             case GS_PSM_T8:
-                decodeLinearIndexed<GSMem::P8>(GSMem::PageTableP8, vram, tex.tbp0, tex.tbw, texW, texH, predecodedClut, dst);
+                decodeLinearIndexed<GSMem::P8>(GSMem::PageTableP8, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, predecodedClut, dst);
                 break;
             case GS_PSM_T8H:
-                decodeLinearIndexed<GSMem::P8H>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, texW, texH, predecodedClut, dst);
+                decodeLinearIndexed<GSMem::P8H>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, predecodedClut, dst);
                 break;
             case GS_PSM_T4:
-                decodeLinearIndexed<GSMem::P4>(GSMem::PageTableP4, vram, tex.tbp0, tex.tbw, texW, texH, predecodedClut, dst);
+                decodeLinearIndexed<GSMem::P4>(GSMem::PageTableP4, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, predecodedClut, dst);
                 break;
             case GS_PSM_T4HL:
-                decodeLinearIndexed<GSMem::P4HL>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, texW, texH, predecodedClut, dst);
+                decodeLinearIndexed<GSMem::P4HL>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, predecodedClut, dst);
                 break;
             case GS_PSM_T4HH:
-                decodeLinearIndexed<GSMem::P4HH>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, texW, texH, predecodedClut, dst);
+                decodeLinearIndexed<GSMem::P4HH>(GSMem::PageTableC32, vram, tex.tbp0, tex.tbw, rx0, ry0, decW, decH, predecodedClut, dst);
                 break;
             default:
-                return nullptr;
+                return {};
             }
 
             Entry entry{};
@@ -1430,7 +1623,7 @@ namespace
             auto [ins, ok] = m_entries.emplace(key, std::move(entry));
             g_perfStats.ltcDecodes.fetch_add(1u, std::memory_order_relaxed);
             g_perfStats.ltcDecodePx.fetch_add(area, std::memory_order_relaxed);
-            return ins->second.pixels;
+            return AcquireResult{ins->second.pixels, static_cast<int>(rx0), static_cast<int>(ry0), decW, decH};
         }
 
     private:
@@ -1496,13 +1689,18 @@ namespace
     void bandBatcherReset(const void *owner);
     void bandBatcherOnClutChanged(const void *owner);
     void bandBatcherFlush(const void *owner, LinearTexCache &ltc);
+    void bandBatcherFlushIfOverlaps(const void *owner, const PageMask512 &mask, LinearTexCache &ltc);
 
     void registerCrashTrace();
     void ensureWatchdog()
     {
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
         static bool started = []()
         {
             registerCrashTrace();
+            const char *wdEnv = std::getenv("PS2X_GS_WATCHDOG");
+            if (!wdEnv || wdEnv[0] == '\0' || wdEnv[0] == '0')
+                return true;
             std::thread([]()
             {
                 for (;;)
@@ -1520,6 +1718,7 @@ namespace
             return true;
         }();
         (void)started;
+#endif
     }
 }
 
@@ -1828,6 +2027,20 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
         return;
 
     const uint32_t entryCount = fourBit ? 16u : 256u;
+    PageMask512 clutMask{};
+    if (tex0.csm == 0u)
+    {
+        clutMask = PageMask512::fromRect(tex0.cpsm, tex0.cbp, 1u, 0u, 0u, 15u, fourBit ? 1u : 15u);
+    }
+    else
+    {
+        const uint32_t cbw = texclut.cbw != 0u ? static_cast<uint32_t>(texclut.cbw) : 1u;
+        const uint32_t cx0 = static_cast<uint32_t>(texclut.cou) << 4u;
+        const uint32_t cy0 = static_cast<uint32_t>(texclut.cov);
+        clutMask = PageMask512::fromRect(tex0.cpsm, tex0.cbp, cbw, cx0, cy0, cx0 + entryCount - 1u, cy0);
+    }
+    bandBatcherFlushIfOverlaps(this, clutMask, linearTexCacheFor(this));
+
     const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
     const uint32_t destinationBase = (static_cast<uint32_t>(tex0.csa) & csaMask) << 4u;
 
@@ -1968,6 +2181,7 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
     const GSDrawState &state = batch.state;
     const auto &ctx = state.context;
     const uint32_t primitiveIndex = s_debugPrimitiveCount.fetch_add(1u, std::memory_order_relaxed);
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
     static uint32_t s_lastFbp = 0xFFFFFFFFu;
     static uint64_t s_spriteNs = 0u, s_triNs = 0u, s_otherNs = 0u;
     static uint32_t s_spriteCnt = 0u, s_triCnt = 0u;
@@ -2067,36 +2281,8 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
             s_lastTypeT = state.prim.type;
             s_lastTmeT = state.prim.tme;
         }
-        static bool s_dumped3d = false, s_dumpedPost = false;
-        if (!s_dumped3d && ctx.frame.fbp == 426u)
-        {
-            s_dumped3d = true;
-            bandBatcherFlush(this, linearTexCacheFor(this));
-            std::ofstream f("D:/american_wasteland_recomp/logs/dbg_3d.ppm", std::ios::binary);
-            f << "P6\n640 448\n255\n";
-            for (uint32_t y = 0; y < 448u; ++y)
-                for (uint32_t x = 0; x < 640u; ++x)
-                {
-                    uint32_t p = readVramFast(GS_PSM_CT32, m_vram, 0u, 10u, x, y);
-                    char rgb[3]{static_cast<char>(p & 0xFFu), static_cast<char>((p >> 8) & 0xFFu), static_cast<char>((p >> 16) & 0xFFu)};
-                    f.write(rgb, 3);
-                }
-        }
-        if (s_dumped3d && !s_dumpedPost && ctx.frame.fbp == 0u && primitiveIndex >= 483930u && ctx.tex0.tbp0 == 4480u)
-        {
-            s_dumpedPost = true;
-            bandBatcherFlush(this, linearTexCacheFor(this));
-            std::ofstream f("D:/american_wasteland_recomp/logs/dbg_post.ppm", std::ios::binary);
-            f << "P6\n640 448\n255\n";
-            for (uint32_t y = 0; y < 448u; ++y)
-                for (uint32_t x = 0; x < 640u; ++x)
-                {
-                    uint32_t p = readVramFast(GS_PSM_CT32, m_vram, 0u, 10u, x, y);
-                    char rgb[3]{static_cast<char>(p & 0xFFu), static_cast<char>((p >> 8) & 0xFFu), static_cast<char>((p >> 16) & 0xFFu)};
-                    f.write(rgb, 3);
-                }
-        }
     }
+#endif
 
     PS2_IF_AGRESSIVE_LOGS({
         const uint32_t primitiveIndex = s_debugPrimitiveCount.load(std::memory_order_relaxed);
@@ -2208,15 +2394,19 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
 
     ensureWatchdog();
     g_perfStats.gsPrim.store(primitiveIndex, std::memory_order_relaxed);
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
     const auto t0 = std::chrono::steady_clock::now();
+#endif
     switch (state.prim.type)
     {
     case GS_PRIM_SPRITE:
         g_perfStats.gsPhase.store(1, std::memory_order_relaxed);
         DrawSprite(batch);
         g_perfStats.gsPhase.store(0, std::memory_order_relaxed);
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
         ++s_spriteCnt;
         s_spriteNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+#endif
         break;
     case GS_PRIM_TRIANGLE:
     case GS_PRIM_TRISTRIP:
@@ -2224,8 +2414,10 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
         g_perfStats.gsPhase.store(4, std::memory_order_relaxed);
         DrawTriangle(batch);
         g_perfStats.gsPhase.store(0, std::memory_order_relaxed);
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
         ++s_triCnt;
         s_triNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+#endif
         break;
     case GS_PRIM_LINE:
     case GS_PRIM_LINESTRIP:
@@ -2238,7 +2430,9 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
                                               GSInternal::framePageBaseToBlock(ctx.zbuf.zbp),
                                               !ctx.zbuf.zmask,
                                               ctx.scissor.x0, ctx.scissor.y0, ctx.scissor.x1, ctx.scissor.y1);
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
         s_otherNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+#endif
         break;
     case GS_PRIM_POINT:
     {
@@ -2258,7 +2452,9 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
                                                   !ctx.zbuf.zmask,
                                                   ctx.scissor.x0, ctx.scissor.y0, ctx.scissor.x1, ctx.scissor.y1);
         }
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
         s_otherNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+#endif
         break;
     }
     default:
@@ -2540,7 +2736,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
 
     if (!state.linearFilter)
     {
-        return samplePoint(static_cast<int>(texUf), static_cast<int>(texVf));
+        return samplePoint(static_cast<int>(std::floor(texUf)), static_cast<int>(std::floor(texVf)));
     }
 
     const float sampleU = texUf - 0.5f;
@@ -2660,7 +2856,10 @@ namespace
                                bool allowEightBitPredecode,
                                uint64_t primArea,
                                LinearTexCache &ltc,
-                               std::array<uint32_t, 256> *syncClutStorage)
+                               std::array<uint32_t, 256> *syncClutStorage,
+                               const TexSampleRect *sampleRect = nullptr,
+                               bool selfOverlap = false,
+                               const TexSampleRect *requiredCoverRect = nullptr)
     {
         FastTexContext tc;
         const auto &tex = state.context.tex0;
@@ -2686,9 +2885,20 @@ namespace
         const bool fourBit = isFourBitIndexedPsm(tex.psm);
         const bool eightBit = isEightBitIndexedPsm(tex.psm);
         tc.isIndexed = fourBit || eightBit;
-        tc.linearOwner = ltc.acquire(vram, tex, state.texa, tc.texW, tc.texH, tc.isIndexed, clut, primArea);
+        LinearTexCache::AcquireResult acq = ltc.acquire(vram, tex, state.texa, tc.texW, tc.texH, tc.isIndexed, clut, primArea, sampleRect, selfOverlap);
+        tc.linearOwner = std::move(acq.pixels);
         tc.linearPixels = tc.linearOwner ? tc.linearOwner->data() : nullptr;
-        if (!tc.linearPixels && tc.isIndexed && syncClutStorage && (fourBit || allowEightBitPredecode))
+        tc.linX0 = acq.x0;
+        tc.linY0 = acq.y0;
+        tc.linW = acq.w;
+        tc.linH = acq.h;
+        tc.linearCoversAll = (tc.linearPixels != nullptr) &&
+                             (!requiredCoverRect ||
+                              (tc.linX0 <= static_cast<int>(requiredCoverRect->x0) &&
+                               tc.linX0 + tc.linW > static_cast<int>(requiredCoverRect->x1) &&
+                               tc.linY0 <= static_cast<int>(requiredCoverRect->y0) &&
+                               tc.linY0 + tc.linH > static_cast<int>(requiredCoverRect->y1)));
+        if ((!tc.linearPixels || !tc.linearCoversAll) && tc.isIndexed && syncClutStorage && (fourBit || allowEightBitPredecode))
         {
             tc.clutPredecoded = true;
             const uint32_t count = fourBit ? 16u : 256u;
@@ -2757,7 +2967,7 @@ namespace
                 float texUf = s.uRowStart;
                 if (!s.linearFilter)
                 {
-                    const int sv = wrapTextureCoordinate(static_cast<int>(rowVf), s.tc.texH, s.tc.wrapV, s.tc.minV, s.tc.maxV);
+                    const int sv = wrapTextureCoordinate(static_cast<int>(std::floor(rowVf)), s.tc.texH, s.tc.wrapV, s.tc.minV, s.tc.maxV);
                     for (int x = s.drawX0; x <= s.drawX1; ++x, texUf += s.duDx)
                     {
                         if (!s.fb.checkEarlyZ(x, y, s.z1))
@@ -2768,7 +2978,7 @@ namespace
                             const int fixedU = clampInt(static_cast<int>((sampleU * 16.0f) + 0.5f), 0, 0xFFFF);
                             sampleU = static_cast<float>(fixedU) * (1.0f / 16.0f);
                         }
-                        const int su = wrapTextureCoordinate(static_cast<int>(sampleU), s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
+                        const int su = wrapTextureCoordinate(static_cast<int>(std::floor(sampleU)), s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
                         const uint32_t texel = s.tc.sampleWrapped(su, sv);
                         const TextureCombineResult color = combineTexture(s.tex, s.r, s.g, s.b, s.a,
                                                                           static_cast<uint8_t>(texel & 0xFFu),
@@ -2785,10 +2995,16 @@ namespace
                     const uint32_t ify = static_cast<uint32_t>((sampleVf - static_cast<float>(tv0)) * 256.0f + 0.5f);
                     const int wv0 = wrapTextureCoordinate(tv0, s.tc.texH, s.tc.wrapV, s.tc.minV, s.tc.maxV);
                     const int wv1 = wrapTextureCoordinate(tv0 + 1, s.tc.texH, s.tc.wrapV, s.tc.minV, s.tc.maxV);
-                    const int cy0 = std::clamp(wv0, 0, s.tc.texH - 1);
-                    const int cy1 = std::clamp(wv1, 0, s.tc.texH - 1);
-                    const uint32_t *linRow0 = s.tc.linearPixels ? (s.tc.linearPixels + static_cast<size_t>(cy0) * static_cast<size_t>(s.tc.texW)) : nullptr;
-                    const uint32_t *linRow1 = s.tc.linearPixels ? (s.tc.linearPixels + static_cast<size_t>(cy1) * static_cast<size_t>(s.tc.texW)) : nullptr;
+                    const int cy0 = std::clamp(wv0, 0, s.tc.texH - 1) - s.tc.linY0;
+                    const int cy1 = std::clamp(wv1, 0, s.tc.texH - 1) - s.tc.linY0;
+                    const unsigned linW = static_cast<unsigned>(s.tc.linW);
+                    const unsigned linH = static_cast<unsigned>(s.tc.linH);
+                    const uint32_t *linRow0 = (s.tc.linearPixels && static_cast<unsigned>(cy0) < linH)
+                                                  ? (s.tc.linearPixels + static_cast<size_t>(cy0) * static_cast<size_t>(s.tc.linW))
+                                                  : nullptr;
+                    const uint32_t *linRow1 = (s.tc.linearPixels && static_cast<unsigned>(cy1) < linH)
+                                                  ? (s.tc.linearPixels + static_cast<size_t>(cy1) * static_cast<size_t>(s.tc.linW))
+                                                  : nullptr;
 
                     for (int x = s.drawX0; x <= s.drawX1; ++x, texUf += s.duDx)
                     {
@@ -2805,12 +3021,14 @@ namespace
                         const uint32_t ifx = static_cast<uint32_t>((suBase - static_cast<float>(tu0)) * 256.0f + 0.5f);
                         const int wu0 = wrapTextureCoordinate(tu0, s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
                         const int wu1 = wrapTextureCoordinate(tu0 + 1, s.tc.texW, s.tc.wrapU, s.tc.minU, s.tc.maxU);
-                        const int cx0 = linRow0 ? std::clamp(wu0, 0, s.tc.texW - 1) : wu0;
-                        const int cx1 = linRow0 ? std::clamp(wu1, 0, s.tc.texW - 1) : wu1;
-                        const uint32_t c00 = linRow0 ? linRow0[cx0] : s.tc.sampleWrapped(wu0, wv0);
-                        const uint32_t c10 = linRow0 ? linRow0[cx1] : s.tc.sampleWrapped(wu1, wv0);
-                        const uint32_t c01 = linRow1 ? linRow1[cx0] : s.tc.sampleWrapped(wu0, wv1);
-                        const uint32_t c11 = linRow1 ? linRow1[cx1] : s.tc.sampleWrapped(wu1, wv1);
+                        const int cx0 = std::clamp(wu0, 0, s.tc.texW - 1) - s.tc.linX0;
+                        const int cx1 = std::clamp(wu1, 0, s.tc.texW - 1) - s.tc.linX0;
+                        const bool linOk = (linRow0 != nullptr) && (linRow1 != nullptr) &&
+                                           static_cast<unsigned>(cx0) < linW && static_cast<unsigned>(cx1) < linW;
+                        const uint32_t c00 = linOk ? linRow0[cx0] : s.tc.sampleWrapped(wu0, wv0);
+                        const uint32_t c10 = linOk ? linRow0[cx1] : s.tc.sampleWrapped(wu1, wv0);
+                        const uint32_t c01 = linOk ? linRow1[cx0] : s.tc.sampleWrapped(wu0, wv1);
+                        const uint32_t c11 = linOk ? linRow1[cx1] : s.tc.sampleWrapped(wu1, wv1);
                         const uint32_t texel = bilinearLerp8888(c00, c10, c01, c11, ifx, ify);
                         const TextureCombineResult color = combineTexture(s.tex, s.r, s.g, s.b, s.a,
                                                                           static_cast<uint8_t>(texel & 0xFFu),
@@ -2933,7 +3151,7 @@ namespace
 
                     const uint32_t texel = t.linearFilter
                                                ? t.tc.sampleBilinear(texUf, texVf)
-                                               : t.tc.samplePoint(static_cast<int>(texUf), static_cast<int>(texVf));
+                                               : t.tc.samplePoint(static_cast<int>(std::floor(texUf)), static_cast<int>(std::floor(texVf)));
 
                     const TextureCombineResult color = combineTexture(t.tex, r, g, b, a,
                                                                       static_cast<uint8_t>(texel & 0xFFu),
@@ -3028,7 +3246,7 @@ namespace
                       const std::array<uint16_t, 512> &clut,
                       bool allowEightBitPredecode)
         {
-            if (tc.linearPixels || !tc.isIndexed)
+            if ((tc.linearPixels && tc.linearCoversAll) || !tc.isIndexed)
                 return;
             if (clutSnapshots.empty() || clutDirty)
             {
@@ -3042,12 +3260,13 @@ namespace
                 return;
 
             const uint64_t tkey = (static_cast<uint64_t>(lastClutSnapIdx) << 32) |
-                                  (static_cast<uint64_t>(tex.cpsm) << 24) |
-                                  (static_cast<uint64_t>(tex.csm) << 23) |
+                                  (static_cast<uint64_t>(tex.cpsm & 0x3Fu) << 24) |
+                                  (static_cast<uint64_t>(tex.csm & 1u) << 23) |
                                   (static_cast<uint64_t>(fourBit ? 1u : 0u) << 22) |
-                                  (static_cast<uint64_t>(tex.csa) << 16) |
-                                  (static_cast<uint64_t>(texa.ta0)) |
-                                  (static_cast<uint64_t>(texa.aem & 1u) << 8);
+                                  (static_cast<uint64_t>(tex.csa & 0x1Fu) << 17) |
+                                  (static_cast<uint64_t>(texa.aem & 1u) << 16) |
+                                  (static_cast<uint64_t>(texa.ta1) << 8) |
+                                  static_cast<uint64_t>(texa.ta0);
             auto it = clutTableKeys.find(tkey);
             if (it != clutTableKeys.end())
             {
@@ -3191,48 +3410,18 @@ namespace
         bandBatcherFor(owner).flush(ltc);
     }
 
+    void bandBatcherFlushIfOverlaps(const void *owner, const PageMask512 &mask, LinearTexCache &ltc)
+    {
+        BandBatcher &batcher = bandBatcherFor(owner);
+        if (!batcher.empty() && batcher.dirtyPages.overlaps(mask))
+            batcher.flush(ltc);
+    }
+
     // Conservative page mask of the texels a primitive can sample, given its UV range.
     // Falls back to the full texture when wrap/region modes make the range non-trivial.
-    PageMask512 texSampleMask(const GSTex0Reg &tex, uint64_t clamp, int texW, int texH,
-                              float uMin, float uMax, float vMin, float vMax)
+    PageMask512 texSampleMask(const GSTex0Reg &tex, const TexSampleRect &rect)
     {
-        const int tw = std::max(1, texW);
-        const int th = std::max(1, texH);
-        auto axis = [](uint32_t mode, uint32_t rmin, uint32_t rmax, float lo, float hi, int size, uint32_t &outLo, uint32_t &outHi)
-        {
-            const uint32_t last = static_cast<uint32_t>(size - 1);
-            outLo = 0u;
-            outHi = last;
-            if (mode == 3u)
-            {
-                // REGION_REPEAT: coord = (c & rmin) | rmax  ->  always within [rmax, rmin | rmax].
-                outLo = std::min(rmax, last);
-                outHi = std::min(rmin | rmax, last);
-                return;
-            }
-            if (!(lo == lo) || !(hi == hi))
-                return;
-            const float flo = std::floor(lo) - 1.0f;
-            const float fhi = std::ceil(hi) + 1.0f;
-            if (mode == 0u && (flo < 0.0f || fhi > static_cast<float>(last)))
-                return;
-            float bLo = 0.0f, bHi = static_cast<float>(last);
-            if (mode == 2u)
-            {
-                bLo = static_cast<float>(std::min(rmin, last));
-                bHi = static_cast<float>(std::min(std::max(rmin, rmax), last));
-            }
-            outLo = static_cast<uint32_t>(std::clamp(flo, bLo, bHi));
-            outHi = static_cast<uint32_t>(std::clamp(fhi, bLo, bHi));
-        };
-        uint32_t ux0, ux1, vy0, vy1;
-        axis(static_cast<uint32_t>(clamp & 0x3u),
-             static_cast<uint32_t>((clamp >> 4) & 0x3FFu), static_cast<uint32_t>((clamp >> 14) & 0x3FFu),
-             uMin, uMax, tw, ux0, ux1);
-        axis(static_cast<uint32_t>((clamp >> 2) & 0x3u),
-             static_cast<uint32_t>((clamp >> 24) & 0x3FFu), static_cast<uint32_t>((clamp >> 34) & 0x3FFu),
-             vMin, vMax, th, vy0, vy1);
-        return PageMask512::fromRect(tex.psm, tex.tbp0, tex.tbw, ux0, vy0, ux1, vy1);
+        return PageMask512::fromRect(tex.psm, tex.tbp0, tex.tbw, rect.x0, rect.y0, rect.x1, rect.y1);
     }
 } // namespace
 
@@ -3295,7 +3484,7 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
     batcher.flushIfTargetChanged(fb, ltc);
 
     const PageMask512 dstMask = BandBatcher::makeDstMask(fb, drawX0, drawY0, drawX1, drawY1);
-    const bool pixelAtomicFb = fb.is32BitFb || fb.is24BitFb || fb.is16BitFb;
+    const bool pixelAtomicFb = fb.is32BitFb || fb.is24BitFb || fb.is16BitFb || fb.fpsm == GS_PSM_T8;
     const bool zNonOverlapping = !fb.zwriteAllowed || (fb.fbp != fb.zbp);
     bool canBatch = pixelAtomicFb && zNonOverlapping;
     if (!pixelAtomicFb)
@@ -3342,15 +3531,29 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
             v1f = (v1.t / q1) * static_cast<float>(state.textureHeight);
         }
 
-        const PageMask512 texMask = texSampleMask(s.tex, ctx.clamp, state.textureWidth, state.textureHeight,
-                                                  std::min(u0f, u1f), std::max(u0f, u1f),
-                                                  std::min(v0f, v1f), std::max(v0f, v1f));
+        const float uMin = std::min(u0f, u1f);
+        const float uMax = std::max(u0f, u1f);
+        const float vMin = std::min(v0f, v1f);
+        const float vMax = std::max(v0f, v1f);
+        const TexSampleRect texRect = computeTexSampleBounds(ctx.clamp, state.textureWidth, state.textureHeight,
+                                                             uMin, uMax, vMin, vMax, s.linearFilter, 0.0f, false);
+        const PageMask512 texMask = texSampleMask(s.tex, texRect);
         if (!batcher.empty() && texMask.overlaps(batcher.dirtyPages))
             batcher.flush(ltc);
 
-        s.tc = makeFastTex(state, m_vram, m_clut, true, areaPx, ltc, &syncClut);
-        // A linear (decoded) snapshot is immune to self-feedback; raw VRAM sampling is not.
-        if (!s.tc.linearPixels && dstMask.overlaps(texMask))
+        const bool selfOverlap = dstMask.overlaps(texMask);
+        TexSampleRect cacheRect = texRect;
+        const size_t rectArea = (texRect.x1 >= texRect.x0 && texRect.y1 >= texRect.y0)
+                                    ? (static_cast<size_t>(texRect.x1 - texRect.x0 + 1u) * static_cast<size_t>(texRect.y1 - texRect.y0 + 1u))
+                                    : 0u;
+        if (!selfOverlap && rectArea > 524288u)
+        {
+            cacheRect = computeTexSampleBounds(ctx.clamp, state.textureWidth, state.textureHeight,
+                                               uMin, uMax, vMin, vMax, s.linearFilter, 0.0f, true);
+        }
+        s.tc = makeFastTex(state, m_vram, m_clut, true, areaPx, ltc, &syncClut, &cacheRect, selfOverlap, &texRect);
+        // A linear (decoded) snapshot covering the full sampled range is immune to self-feedback; raw VRAM sampling is not.
+        if (!(s.tc.linearPixels && s.tc.linearCoversAll) && selfOverlap)
         {
             if (canBatch)
             {
@@ -3550,7 +3753,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
     batcher.flushIfTargetChanged(fb, ltc);
 
     const PageMask512 dstMask = BandBatcher::makeDstMask(fb, minX, minY, maxX, maxY);
-    const bool pixelAtomicFb = fb.is32BitFb || fb.is24BitFb || fb.is16BitFb;
+    const bool pixelAtomicFb = fb.is32BitFb || fb.is24BitFb || fb.is16BitFb || fb.fpsm == GS_PSM_T8;
     const bool zNonOverlapping = !fb.zwriteAllowed || (fb.fbp != fb.zbp);
     bool canBatch = pixelAtomicFb && zNonOverlapping;
     if (!pixelAtomicFb)
@@ -3620,13 +3823,15 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                 uMin = uMax = vMin = vMax = std::numeric_limits<float>::quiet_NaN();
             }
         }
-        const PageMask512 texMask = texSampleMask(t.tex, ctx.clamp, state.textureWidth, state.textureHeight,
-                                                  uMin, uMax, vMin, vMax);
+        const TexSampleRect texRect = computeTexSampleBounds(ctx.clamp, state.textureWidth, state.textureHeight,
+                                                             uMin, uMax, vMin, vMax, t.linearFilter, 1.0f, false);
+        const PageMask512 texMask = texSampleMask(t.tex, texRect);
         if (!batcher.empty() && texMask.overlaps(batcher.dirtyPages))
             batcher.flush(ltc);
 
-        t.tc = makeFastTex(state, m_vram, m_clut, bboxArea >= 128, static_cast<uint64_t>(bboxArea), ltc, &syncClut);
-        if (!t.tc.linearPixels && dstMask.overlaps(texMask))
+        const bool selfOverlap = dstMask.overlaps(texMask);
+        t.tc = makeFastTex(state, m_vram, m_clut, bboxArea >= 128, static_cast<uint64_t>(bboxArea), ltc, &syncClut, &texRect, selfOverlap, &texRect);
+        if (!(t.tc.linearPixels && t.tc.linearCoversAll) && selfOverlap)
         {
             if (canBatch)
                 g_perfStats.bbSelf.fetch_add(1u, std::memory_order_relaxed);
@@ -4178,6 +4383,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     decodeDisplaySize(request.display2, width2, height2);
     const bool valid1 = pmode.enableCrt1 && hasDisplaySetup(request.display1, displayFrame1);
     const bool valid2 = pmode.enableCrt2 && hasDisplaySetup(request.display2, displayFrame2) && (displayFrame2.fbp != displayFrame1.fbp);
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
     {
         static uint64_t s_lastPresentLogTick = 0;
         if (request.vsyncTick >= s_lastPresentLogTick + 60u)
@@ -4202,6 +4408,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                       << std::endl;
         }
     }
+#endif
     if (!valid1 && !valid2)
         return result;
 

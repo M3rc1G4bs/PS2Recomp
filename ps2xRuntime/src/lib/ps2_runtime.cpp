@@ -19,6 +19,7 @@
 #include <fstream>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <chrono>
@@ -531,9 +532,11 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             {
                 if (dumpEnv[0] != '\0' && dumpEnv[0] != '0')
                 {
-                    char filename[256];
-                    std::snprintf(filename, sizeof(filename), "D:/american_wasteland_recomp/logs/auto_frame_%04u_tick_%llu.png",
-                                  s_dumpIndex, static_cast<unsigned long long>(s_presentationFrameCount));
+                    const char *logDirEnv = std::getenv("PS2X_LOG_DIR");
+                    const char *logDir = (logDirEnv && logDirEnv[0] != '\0') ? logDirEnv : "../logs";
+                    char filename[512];
+                    std::snprintf(filename, sizeof(filename), "%s/auto_frame_%04u_tick_%llu.png",
+                                  logDir, s_dumpIndex, static_cast<unsigned long long>(s_presentationFrameCount));
                     Image img{};
                     img.data = s_uploadBuffer.data();
                     img.width = static_cast<int>(FB_WIDTH);
@@ -2454,8 +2457,10 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
 
 void PS2Runtime::run()
 {
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
     std::cout << std::unitbuf;
     std::cerr << std::unitbuf;
+#endif
     m_stopRequested.store(false, std::memory_order_relaxed);
     ps2_stubs::resetSifState();
     resetIop();
@@ -2583,10 +2588,12 @@ void PS2Runtime::run()
             Image screenImg = LoadImageFromScreen();
             if (screenImg.data != nullptr)
             {
-                char pathBuf[256];
+                const char *logDirEnv = std::getenv("PS2X_LOG_DIR");
+                const char *logDir = (logDirEnv && logDirEnv[0] != '\0') ? logDirEnv : "../logs";
+                char pathBuf[512];
                 std::snprintf(pathBuf, sizeof(pathBuf),
-                              "D:/american_wasteland_recomp/logs/screen_tick_%llu.png",
-                              static_cast<unsigned long long>(tick));
+                              "%s/screen_tick_%llu.png",
+                              logDir, static_cast<unsigned long long>(tick));
                 ExportImage(screenImg, pathBuf);
                 UnloadImage(screenImg);
             }

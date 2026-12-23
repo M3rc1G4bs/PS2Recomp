@@ -1,6 +1,6 @@
 #include "ps2_runtime.h"
 #include "games_database.h"
-#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA) && !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
 #include "ps2_debug_panel.h"
 #endif
 
@@ -176,10 +176,12 @@ int main(int argc, char *argv[])
             std::filesystem::current_path(appDir, ec);
         }
     }
+#if defined(PS2_RUNTIME_LOGS)
     freopen("thaw_switch.log", "w", stdout);
     freopen("thaw_switch.log", "a", stderr);
-    setvbuf(stdout, NULL, _IONBF, 0);
-    setvbuf(stderr, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+#endif
 #endif
 #if defined(__ANDROID__)
     redirectStdioToLogcat();

@@ -1,10 +1,13 @@
 #include "Common.h"
 #include "Audio.h"
+#include "../../ps2_iop_transport.h"
 
 namespace ps2_stubs
 {
     namespace
     {
+        constexpr uint32_t kLibSdRpcSid = 0x80000701u;
+        constexpr uint32_t kLibSdCmdInit = 0x8000u;
         constexpr uint32_t kLibSdCmdSetParam = 0x8010u;
         constexpr uint32_t kLibSdCmdVoiceTrans = 0x80D0u;
         constexpr uint32_t kLibSdCmdBlockTrans = 0x80E0u;
@@ -76,8 +79,6 @@ namespace ps2_stubs
 
     void sceSdRemote(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)runtime;
-
         const uint32_t cmd = getRegU32(ctx, 5);
         const uint32_t cmdArg0 = getRegU32(ctx, 6);
         const uint32_t cmdArg1 = getRegU32(ctx, 7);
@@ -91,6 +92,55 @@ namespace ps2_stubs
         const uint32_t arg4 = (arg4Reg != 0u) ? arg4Reg : arg4Stk;
         const uint32_t arg5 = (arg5Reg != 0u) ? arg5Reg : arg5Stk;
         const uint32_t arg6 = (arg6Reg != 0u) ? arg6Reg : arg6Stk;
+
+        if (cmd == kLibSdCmdInit)
+        {
+            uint32_t returnValue = 0u;
+            if (runtime != nullptr && rdram != nullptr)
+            {
+                const uint32_t spPhys = sp & PS2_RAM_MASK;
+                const uint32_t scratchAddr = (spPhys >= 0x100u) ? ((spPhys - 0x80u) & ~0xFu) : 0u;
+                if (scratchAddr != 0u && scratchAddr + 0x40u <= PS2_RAM_SIZE)
+                {
+                    uint8_t saved[64]{};
+                    std::memcpy(saved, rdram + scratchAddr, sizeof(saved));
+
+                    uint32_t sendWords[16]{};
+                    sendWords[1] = cmdArg0;
+                    sendWords[2] = cmdArg1;
+                    sendWords[3] = arg4;
+                    sendWords[4] = arg5;
+                    sendWords[5] = arg6;
+                    std::memcpy(rdram + scratchAddr, sendWords, sizeof(sendWords));
+
+                    ps2x::iop::RpcRequest req{};
+                    req.sid = kLibSdRpcSid;
+                    req.function = cmd;
+                    req.mode = 0u;
+                    req.send = {scratchAddr, 64u};
+                    req.receive = {scratchAddr, 4u};
+
+                    const auto iopResult = PS2IopTransport::handleRpc(runtime, rdram, ctx, req);
+                    if (iopResult.handled)
+                    {
+                        std::memcpy(&returnValue, rdram + scratchAddr, sizeof(returnValue));
+                    }
+
+                    std::memcpy(rdram + scratchAddr, saved, sizeof(saved));
+
+                    std::cout << "[Audio:SdInit] sid=0x" << std::hex << kLibSdRpcSid
+                              << " cmd=0x" << cmd << " flag=0x" << cmdArg0
+                              << " handled=" << std::dec << (iopResult.handled ? 1 : 0)
+                              << " ret=0x" << std::hex << returnValue << std::dec << std::endl;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_audio_stub_mutex);
+                g_audio_stub_state.initialized = true;
+            }
+            setReturnU32(ctx, returnValue);
+            return;
+        }
 
         std::lock_guard<std::mutex> lock(g_audio_stub_mutex);
         g_audio_stub_state.initialized = true;

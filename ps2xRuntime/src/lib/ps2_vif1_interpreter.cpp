@@ -497,28 +497,6 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (qwCount > 0)
             {
-                static int s_vdDbg = 0;
-                if (s_vdDbg < 5 && qwCount * 16u >= 1024u)
-                {
-                    uint32_t hits = 0u;
-                    for (uint32_t off = 0; off + 8u <= qwCount * 16u; off += 8u)
-                    {
-                        uint16_t xw = 0;
-                        std::memcpy(&xw, data + pos + off, 2);
-                        if (xw >= 38194u && xw <= 38202u)
-                            ++hits;
-                    }
-                    if (hits >= 5u)
-                    {
-                        ++s_vdDbg;
-                        const bool inRdram = (data >= m_rdram && data < m_rdram + PS2_RAM_SIZE);
-                        const bool inSpr = (data >= m_scratchpad && data < m_scratchpad + PS2_SCRATCHPAD_SIZE);
-                        std::cout << "[vif-direct:9536] sizeBytes=" << sizeBytes << " qw=" << qwCount
-                                  << " inRdram=" << inRdram << " inSpr=" << inSpr
-                                  << " off=0x" << std::hex << (inRdram ? (data + pos - m_rdram) : (inSpr ? (data + pos - m_scratchpad) : 0))
-                                  << std::dec << " hits=" << hits << std::endl;
-                    }
-                }
                 const bool directHl = (opcode == VIF_DIRECTHL);
                 submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
 
@@ -597,8 +575,321 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
+                bool usedFastPath = false;
+
+                // Fast-path for contiguous unmasked mode-0 UNPACK (cl == wl):
+                // avoids per-vector modulo/division and unnecessary 16B destination RMW.
+                if (!maskEnable && (vif1_regs.mode & 3u) == 0u && cl == wl && PS2_VU1_DATA_SIZE >= 0x4000u)
+                {
+                    uint32_t destVec = vuAddr;
+                    const uint8_t *srcVec = srcBase;
+                    if (vl == 0u)
+                    {
+                        if (vn == 3u) // V4_32
+                        {
+                            if (vuAddr + writeVectorCount <= 1024u)
+                            {
+                                std::memcpy(m_vu1Data + vuAddr * 16u, srcBase, writeVectorCount * 16u);
+                            }
+                            else
+                            {
+                                const uint32_t firstVecs = 1024u - vuAddr;
+                                std::memcpy(m_vu1Data + vuAddr * 16u, srcBase, firstVecs * 16u);
+                                std::memcpy(m_vu1Data, srcBase + firstVecs * 16u, (writeVectorCount - firstVecs) * 16u);
+                            }
+                            usedFastPath = true;
+                        }
+                        else if (vn == 2u) // V3_32 (preserves lane W)
+                        {
+                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            {
+                                std::memcpy(m_vu1Data + destVec * 16u, srcVec, 12u);
+                                destVec = (destVec + 1u) & 0x3FFu;
+                                srcVec += 12u;
+                            }
+                            usedFastPath = true;
+                        }
+                        else if (vn == 1u) // V2_32 (preserves lanes Z, W)
+                        {
+                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            {
+                                std::memcpy(m_vu1Data + destVec * 16u, srcVec, 8u);
+                                destVec = (destVec + 1u) & 0x3FFu;
+                                srcVec += 8u;
+                            }
+                            usedFastPath = true;
+                        }
+                        else // S_32
+                        {
+                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            {
+                                uint32_t scalar = 0u;
+                                std::memcpy(&scalar, srcVec, 4u);
+                                const uint32_t out[4] = {scalar, scalar, scalar, scalar};
+                                std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                                destVec = (destVec + 1u) & 0x3FFu;
+                                srcVec += 4u;
+                            }
+                            usedFastPath = true;
+                        }
+                    }
+                    else if (vl == 1u)
+                    {
+                        if (vn == 3u) // V4_16
+                        {
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    uint16_t raw[4];
+                                    std::memcpy(raw, srcVec, 8u);
+                                    const uint32_t out[4] = {raw[0], raw[1], raw[2], raw[3]};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 8u;
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    int16_t raw[4];
+                                    std::memcpy(raw, srcVec, 8u);
+                                    const uint32_t out[4] = {
+                                        static_cast<uint32_t>(static_cast<int32_t>(raw[0])),
+                                        static_cast<uint32_t>(static_cast<int32_t>(raw[1])),
+                                        static_cast<uint32_t>(static_cast<int32_t>(raw[2])),
+                                        static_cast<uint32_t>(static_cast<int32_t>(raw[3]))};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 8u;
+                                }
+                            }
+                            usedFastPath = true;
+                        }
+                        else if (vn == 2u) // V3_16 (preserves lane W)
+                        {
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    uint16_t raw[3];
+                                    std::memcpy(raw, srcVec, 6u);
+                                    const uint32_t out[3] = {raw[0], raw[1], raw[2]};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 12u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 6u;
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    int16_t raw[3];
+                                    std::memcpy(raw, srcVec, 6u);
+                                    const uint32_t out[3] = {
+                                        static_cast<uint32_t>(static_cast<int32_t>(raw[0])),
+                                        static_cast<uint32_t>(static_cast<int32_t>(raw[1])),
+                                        static_cast<uint32_t>(static_cast<int32_t>(raw[2]))};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 12u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 6u;
+                                }
+                            }
+                            usedFastPath = true;
+                        }
+                        else if (vn == 1u) // V2_16 (preserves lanes Z, W)
+                        {
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    uint16_t raw[2];
+                                    std::memcpy(raw, srcVec, 4u);
+                                    const uint32_t out[2] = {raw[0], raw[1]};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 8u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 4u;
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    int16_t raw[2];
+                                    std::memcpy(raw, srcVec, 4u);
+                                    const uint32_t out[2] = {
+                                        static_cast<uint32_t>(static_cast<int32_t>(raw[0])),
+                                        static_cast<uint32_t>(static_cast<int32_t>(raw[1]))};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 8u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 4u;
+                                }
+                            }
+                            usedFastPath = true;
+                        }
+                        else // S_16
+                        {
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    uint16_t raw = 0u;
+                                    std::memcpy(&raw, srcVec, 2u);
+                                    const uint32_t scalar = raw;
+                                    const uint32_t out[4] = {scalar, scalar, scalar, scalar};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 2u;
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    int16_t raw = 0;
+                                    std::memcpy(&raw, srcVec, 2u);
+                                    const uint32_t scalar = static_cast<uint32_t>(static_cast<int32_t>(raw));
+                                    const uint32_t out[4] = {scalar, scalar, scalar, scalar};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 2u;
+                                }
+                            }
+                            usedFastPath = true;
+                        }
+                    }
+                    else if (vl == 2u)
+                    {
+                        if (vn == 3u) // V4_8
+                        {
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    const uint32_t out[4] = {srcVec[0], srcVec[1], srcVec[2], srcVec[3]};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 4u;
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    const uint32_t out[4] = {
+                                        static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[0]))),
+                                        static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[1]))),
+                                        static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[2]))),
+                                        static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[3])))};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 4u;
+                                }
+                            }
+                            usedFastPath = true;
+                        }
+                        else if (vn == 2u) // V3_8 (preserves lane W)
+                        {
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    const uint32_t out[3] = {srcVec[0], srcVec[1], srcVec[2]};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 12u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 3u;
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    const uint32_t out[3] = {
+                                        static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[0]))),
+                                        static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[1]))),
+                                        static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[2])))};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 12u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 3u;
+                                }
+                            }
+                            usedFastPath = true;
+                        }
+                        else if (vn == 1u) // V2_8 (preserves lanes Z, W)
+                        {
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    const uint32_t out[2] = {srcVec[0], srcVec[1]};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 8u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 2u;
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    const uint32_t out[2] = {
+                                        static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[0]))),
+                                        static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[1])))};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 8u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 2u;
+                                }
+                            }
+                            usedFastPath = true;
+                        }
+                        else // S_8
+                        {
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    const uint32_t scalar = srcVec[0];
+                                    const uint32_t out[4] = {scalar, scalar, scalar, scalar};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 1u;
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                {
+                                    const uint32_t scalar = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[0])));
+                                    const uint32_t out[4] = {scalar, scalar, scalar, scalar};
+                                    std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                                    destVec = (destVec + 1u) & 0x3FFu;
+                                    srcVec += 1u;
+                                }
+                            }
+                            usedFastPath = true;
+                        }
+                    }
+                    else if (vl == 3u && vn == 3u) // V4_5
+                    {
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            uint16_t packed = 0u;
+                            std::memcpy(&packed, srcVec, 2u);
+                            const uint32_t out[4] = {
+                                static_cast<uint32_t>(packed & 0x1Fu),
+                                static_cast<uint32_t>((packed >> 5) & 0x1Fu),
+                                static_cast<uint32_t>((packed >> 10) & 0x1Fu),
+                                static_cast<uint32_t>((packed >> 15) & 0x01u)};
+                            std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                            destVec = (destVec + 1u) & 0x3FFu;
+                            srcVec += 2u;
+                        }
+                        usedFastPath = true;
+                    }
+                }
+
                 uint32_t srcIndex = 0u;
-                for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
+                for (uint32_t writeIndex = 0; !usedFastPath && writeIndex < writeVectorCount; ++writeIndex)
                 {
                     const uint32_t cyclePos = writeIndex % wl;
                     const bool sourceAvailable = (cl >= wl) || (cyclePos < cl);

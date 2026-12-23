@@ -1,5 +1,6 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 
@@ -122,17 +123,104 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
 
     if (const char *autoEnv = std::getenv("PS2X_AUTO_INPUT"))
     {
-        if (autoEnv[0] != '\0' && autoEnv[0] != '0')
+        const int autoMode = std::atoi(autoEnv);
+        if (autoMode == 1)
         {
             static uint32_t s_padPollCount = 0u;
+            static const auto s_autoStart = std::chrono::steady_clock::now();
             ++s_padPollCount;
-            if ((s_padPollCount % 120u) >= 60u && (s_padPollCount % 120u) < 66u)
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - s_autoStart)
+                                       .count();
+            const bool timedStartPulse =
+                (elapsedMs >= 42000 && elapsedMs < 42600) ||
+                (elapsedMs >= 75000 && elapsedMs < 75600) ||
+                (elapsedMs >= 90000 && elapsedMs < 90600) ||
+                (elapsedMs >= 105000 && elapsedMs < 105600);
+            if (s_padPollCount < 100u)
             {
-                clearBit(PAD_START);
+                if (s_padPollCount >= 60u && s_padPollCount < 66u)
+                {
+                    clearBit(PAD_START);
+                }
+                else if (s_padPollCount >= 90u && s_padPollCount < 96u)
+                {
+                    clearBit(PAD_CROSS);
+                }
             }
-            else if ((s_padPollCount % 120u) >= 90u && (s_padPollCount % 120u) < 96u)
+            else
             {
-                clearBit(PAD_CROSS);
+                if ((s_padPollCount >= 115u && s_padPollCount < 119u) || timedStartPulse)
+                {
+                    clearBit(PAD_START);
+                }
+                else
+                {
+                    const uint32_t phase = (s_padPollCount - 100u) % 45u;
+                    if (phase >= 20u && phase < 24u)
+                    {
+                        clearBit(PAD_CROSS);
+                    }
+                    else if (s_padPollCount >= 220u)
+                    {
+                        // Push left stick forward to skate/move once live gameplay begins
+                        data[7] = 0x20;
+                    }
+                }
+            }
+        }
+        else if (autoMode == 2)
+        {
+            // Classic Mode direct-to-gameplay autonomous driver
+            static uint32_t s_padPollCount2 = 0u;
+            static const auto s_autoStart2 = std::chrono::steady_clock::now();
+            ++s_padPollCount2;
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - s_autoStart2)
+                                       .count();
+            static uint32_t s_downPolls = 0u;
+            static uint32_t s_upPolls = 0u;
+            if (elapsedMs < 9500)
+            {
+                if ((s_padPollCount2 >= 60u && s_padPollCount2 < 66u) ||
+                    (s_padPollCount2 >= 115u && s_padPollCount2 < 119u))
+                {
+                    clearBit(PAD_START);
+                }
+            }
+            else if (elapsedMs >= 13000 && s_downPolls < 3u)
+            {
+                // Poll-counted tap (immune to menu transition pauses): STORY MODE -> CLASSIC MODE
+                ++s_downPolls;
+                clearBit(PAD_DOWN);
+            }
+            else if (elapsedMs >= 28000 && s_upPolls < 3u)
+            {
+                // Poll-counted tap: wrap ENTER INITIALS cursor from '1' -> 'Done'
+                ++s_upPolls;
+                clearBit(PAD_UP);
+            }
+            else if (elapsedMs >= 15000 && elapsedMs < 65000 && s_downPolls >= 3u)
+            {
+                // Confirm CLASSIC MODE -> Difficulty -> Done -> Level -> PLAY LEVEL
+                if (((elapsedMs - 15000) % 2000) < 300)
+                {
+                    clearBit(PAD_CROSS);
+                }
+            }
+            else if (elapsedMs >= 65000)
+            {
+                // Live gameplay: push left stick forward + periodic ollie (Cross) & flip trick (Square)
+                data[7] = 0x20;
+                const auto trickPhase = (elapsedMs - 65000) % 4000;
+                if (trickPhase >= 1000 && trickPhase < 1400)
+                {
+                    clearBit(PAD_CROSS);
+                }
+                else if (trickPhase >= 1500 && trickPhase < 1850)
+                {
+                    clearBit(PAD_SQUARE);
+                }
             }
         }
     }

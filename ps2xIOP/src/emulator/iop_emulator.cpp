@@ -93,6 +93,15 @@ namespace ps2x::iop::detail
             uint32_t argument = 0u;
         };
 
+        struct AlarmEntry
+        {
+            uint64_t dueCycle = 0u;
+            uint32_t callback = 0u;
+            uint32_t common = 0u;
+            uint32_t gp = 0u;
+            bool active = false;
+        };
+
         explicit Impl(IopHost &hostRef)
             : host(hostRef),
               sysmem(host, memory),
@@ -126,6 +135,7 @@ namespace ps2x::iop::detail
             ioman.reset();
             pendingDmaInterrupts.clear();
             pendingGuestCallbacks.clear();
+            alarms.clear();
             nextModuleId = 1;
             moduleCursor = kModuleLoadBase;
             totalCycles = 0;
@@ -135,6 +145,7 @@ namespace ps2x::iop::detail
             lastError.clear();
             servicingDmaInterrupts = false;
             servicingGuestCallbacks = false;
+            servicingAlarms = false;
             callDepth = 0u;
             secrMcCommandHandler = {};
             secrMcDevIdHandler = {};
@@ -268,6 +279,40 @@ namespace ps2x::iop::detail
 
             if (iequals(call.library, "thbase") || iequals(call.library, "threadman"))
             {
+                if (call.ordinal == 35u || call.ordinal == 36u) // SetAlarm / iSetAlarm
+                {
+                    const uint32_t clockPtr = cpu.gpr[4];
+                    const uint32_t cbAddr = cpu.gpr[5];
+                    const uint32_t common = cpu.gpr[6];
+                    if (clockPtr == 0u || cbAddr == 0u)
+                    {
+                        setV0(static_cast<uint32_t>(-400));
+                        return ImportDisposition::Handled;
+                    }
+                    const uint64_t ticks = static_cast<uint64_t>(memory.read32(clockPtr)) |
+                                           (static_cast<uint64_t>(memory.read32(clockPtr + 4u)) << 32u);
+                    const uint64_t dueCycle = totalCycles + std::max<uint64_t>(ticks, 1u);
+                    scheduleAlarm(AlarmEntry{dueCycle, cbAddr, common, cpu.gpr[28], true});
+                    setV0(0u);
+                    return ImportDisposition::Handled;
+                }
+                if (call.ordinal == 37u || call.ordinal == 38u) // CancelAlarm / iCancelAlarm
+                {
+                    const uint32_t cbAddr = cpu.gpr[4];
+                    const uint32_t common = cpu.gpr[5];
+                    bool found = false;
+                    for (AlarmEntry &slot : alarms)
+                    {
+                        if (slot.active && slot.callback == cbAddr && slot.common == common)
+                        {
+                            slot.active = false;
+                            found = true;
+                            break;
+                        }
+                    }
+                    setV0(found ? 0u : static_cast<uint32_t>(-422));
+                    return ImportDisposition::Handled;
+                }
                 return kernel.dispatchThreadImport(call.ordinal, cpu, totalCycles)
                            ? ImportDisposition::Handled
                            : ImportDisposition::Missing;
@@ -421,6 +466,8 @@ namespace ps2x::iop::detail
                     servicePendingDmaInterrupts();
                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
                     servicePendingGuestCallbacks();
+                if (!servicingAlarms && !alarms.empty())
+                    servicePendingAlarms();
             }
             activeCpu = previous;
             return static_cast<uint32_t>(totalInstructions - start);
@@ -564,6 +611,67 @@ namespace ps2x::iop::detail
             servicingGuestCallbacks = false;
         }
 
+        void scheduleAlarm(const AlarmEntry &entry)
+        {
+            for (AlarmEntry &slot : alarms)
+            {
+                if (!slot.active)
+                {
+                    slot = entry;
+                    return;
+                }
+            }
+            alarms.push_back(entry);
+        }
+
+        void servicePendingAlarms()
+        {
+            if (servicingAlarms || alarms.empty())
+                return;
+
+            std::vector<AlarmEntry> due;
+            for (AlarmEntry &slot : alarms)
+            {
+                if (slot.active && slot.dueCycle <= totalCycles)
+                {
+                    slot.active = false;
+                    due.push_back(slot);
+                }
+            }
+            if (due.empty())
+                return;
+
+            servicingAlarms = true;
+            struct ServiceGuard
+            {
+                bool &flag;
+                ~ServiceGuard() { flag = false; }
+            } guard{servicingAlarms};
+
+            for (const AlarmEntry &entry : due)
+            {
+                if (entry.callback == 0u)
+                    continue;
+                const uint32_t nextTicks = callFunction(entry.callback,
+                                                        entry.common,
+                                                        0u,
+                                                        0u,
+                                                        0u,
+                                                        entry.gp,
+                                                        100000u);
+                if (nextTicks != 0u)
+                {
+                    scheduleAlarm(AlarmEntry{
+                        totalCycles + static_cast<uint64_t>(nextTicks),
+                        entry.callback,
+                        entry.common,
+                        entry.gp,
+                        true,
+                    });
+                }
+            }
+        }
+
         void runCycles(uint64_t cycles) noexcept
         {
             try
@@ -573,6 +681,7 @@ namespace ps2x::iop::detail
                 {
                     servicePendingDmaInterrupts();
                     servicePendingGuestCallbacks();
+                    servicePendingAlarms();
                     timrman.serviceDue(totalCycles, *this);
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
@@ -582,6 +691,11 @@ namespace ps2x::iop::detail
                             nextWake = std::min(nextWake, completionCycle);
                         if (!pendingGuestCallbacks.empty())
                             nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
+                        for (const AlarmEntry &alarm : alarms)
+                        {
+                            if (alarm.active)
+                                nextWake = std::min(nextWake, alarm.dueCycle);
+                        }
                         nextWake = timrman.nextEventCycle(nextWake);
                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
                         continue;
@@ -683,6 +797,12 @@ namespace ps2x::iop::detail
             kernel.terminateThreadsInRange(it->second.base, it->second.size);
             rpc.removeServersInRange(it->second.base, it->second.size);
             imports.eraseRange(it->second.base, it->second.size);
+            for (AlarmEntry &alarm : alarms)
+            {
+                const uint32_t cbPhys = IopMemory::physicalAddress(alarm.callback);
+                if (alarm.active && cbPhys >= it->second.base && cbPhys < it->second.base + it->second.size)
+                    alarm.active = false;
+            }
             modules.erase(it);
             kernel.cleanupDeadThreads();
             if (result)
@@ -709,6 +829,7 @@ namespace ps2x::iop::detail
         std::map<int, Module> modules;
         std::map<int, uint64_t> pendingDmaInterrupts;
         std::multimap<uint64_t, ScheduledGuestCallback> pendingGuestCallbacks;
+        std::vector<AlarmEntry> alarms;
         uint32_t nextModuleId = 1;
         uint32_t moduleCursor = kModuleLoadBase;
         uint64_t totalCycles = 0;
@@ -718,6 +839,7 @@ namespace ps2x::iop::detail
         std::string lastError;
         bool servicingDmaInterrupts = false;
         bool servicingGuestCallbacks = false;
+        bool servicingAlarms = false;
         uint32_t callDepth = 0u;
         GuestCallback secrMcCommandHandler;
         GuestCallback secrMcDevIdHandler;

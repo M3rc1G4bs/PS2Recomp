@@ -10,6 +10,8 @@
 #include "thaw_merged_overrides.inl"
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
@@ -235,17 +237,22 @@ namespace ps2_game_overrides
             SET_GPR_U32(&padCtx, 5, slot);
             SET_GPR_U32(&padCtx, 6, dmaBuf);
             ps2_stubs::scePadPortOpen(rdram, &padCtx, runtime);
-            // Enable DualShock2 analog mode on this port as well
+            // Enable DualShock2 analog and button pressure modes on this port
             SET_GPR_U32(&padCtx, 4, port);
             SET_GPR_U32(&padCtx, 5, slot);
             SET_GPR_U32(&padCtx, 6, 1u);
             ps2_stubs::scePadSetMainMode(rdram, &padCtx, runtime);
+            SET_GPR_U32(&padCtx, 4, port);
+            SET_GPR_U32(&padCtx, 5, slot);
+            ps2_stubs::scePadEnterPressMode(rdram, &padCtx, runtime);
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
             static uint32_t s_openLogCount = 0;
             if (s_openLogCount < 8u)
             {
                 std::printf("[ds2u:open] port=%u slot=%u dmaBuf=0x%08x\n", port, slot, dmaBuf);
                 ++s_openLogCount;
             }
+#endif
             setReturnS32(ctx, static_cast<int32_t>(port));
             ctx->pc = getRegU32(ctx, 31);
         }
@@ -267,12 +274,14 @@ namespace ps2_game_overrides
             (void)runtime;
             const int32_t handle = static_cast<int32_t>(getRegU32(ctx, 4));
             const int32_t ret = (handle < 0) ? -1 : ((handle == 0) ? 1 : 0);
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
             static uint32_t s_stateLogCount = 0;
             if (s_stateLogCount < 8u)
             {
                 std::printf("[ds2u:getState] handle=%d -> %d (ra=0x%08x)\n", handle, ret, getRegU32(ctx, 31));
                 ++s_stateLogCount;
             }
+#endif
             setReturnS32(ctx, ret);
             ctx->pc = getRegU32(ctx, 31);
         }
@@ -288,6 +297,7 @@ namespace ps2_game_overrides
             {
                 *reinterpret_cast<uint32_t *>(outPtr) = 0xFFFFFFFFu;
             }
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
             static uint32_t s_infoLogCount = 0;
             if (s_infoLogCount < 8u)
             {
@@ -295,6 +305,7 @@ namespace ps2_game_overrides
                             static_cast<int32_t>(getRegU32(ctx, 4)), outAddr);
                 ++s_infoLogCount;
             }
+#endif
             setReturnS32(ctx, 7);
             ctx->pc = getRegU32(ctx, 31);
         }
@@ -319,6 +330,7 @@ namespace ps2_game_overrides
             // sticks at out_data[2..5], pressures at out_data[6..17] (i.e. raw DS2 payload + 2).
             const int32_t handle = static_cast<int32_t>(getRegU32(ctx, 4));
             const uint32_t outAddr = getRegU32(ctx, 5);
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
             static uint32_t s_readLogCount = 0;
             if (s_readLogCount < 8u)
             {
@@ -326,6 +338,7 @@ namespace ps2_game_overrides
                             handle, outAddr, getRegU32(ctx, 31));
                 ++s_readLogCount;
             }
+#endif
             if (handle != 0 || outAddr < 2u)
             {
                 setReturnS32(ctx, 0);
@@ -346,6 +359,9 @@ namespace ps2_game_overrides
                 SET_GPR_U32(&openCtx, 5, 0u);
                 SET_GPR_U32(&openCtx, 6, 1u);
                 ps2_stubs::scePadSetMainMode(rdram, &openCtx, runtime);
+                SET_GPR_U32(&openCtx, 4, 0u);
+                SET_GPR_U32(&openCtx, 5, 0u);
+                ps2_stubs::scePadEnterPressMode(rdram, &openCtx, runtime);
                 s_portOpened = true;
             }
 
@@ -375,6 +391,8 @@ namespace ps2_game_overrides
             SET_GPR_U32(&readCtx, 5, 0u);
             SET_GPR_U32(&readCtx, 6, outAddr - 2u);
             ps2_stubs::scePadRead(rdram, &readCtx, runtime);
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__)
+            if (const char *tracePad = std::getenv("PS2X_TRACE_PAD"); tracePad && tracePad[0] != '\0' && tracePad[0] != '0')
             {
                 static uint32_t s_padTraceCount = 0;
                 const uint32_t n = s_padTraceCount++;
@@ -389,6 +407,7 @@ namespace ps2_game_overrides
                     }
                 }
             }
+#endif
             setReturnS32(ctx, 7);
             ctx->pc = getRegU32(ctx, 31);
         }
@@ -512,6 +531,234 @@ namespace ps2_game_overrides
             ctx->pc = getRegU32(ctx, 31);
         }
 
+        PS2Runtime::RecompiledFunction s_origSub00201D88 = nullptr;
+
+        void thawSub00201D88Fix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            // sub_00201D88's final jr $ra (0x201FFC) lost its delay slot (0x202000: addiu $sp, $sp, +0x70)
+            // when the recompiler split the function at 0x202000. Restore $sp on normal return.
+            const uint32_t origSp = GPR_U32(ctx, 29);
+            const uint32_t origRa = GPR_U32(ctx, 31);
+            s_origSub00201D88(rdram, ctx, runtime);
+            if (ctx->pc == origRa && GPR_U32(ctx, 29) == static_cast<uint32_t>(origSp - 0x70u))
+            {
+                SET_GPR_S32(ctx, 29, static_cast<int32_t>(origSp));
+            }
+        }
+
+        void thawSub0024F828Fix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            // Combined 0x24F828..0x24F84C (fixes split delay slot at 0x24F840 for jalr at 0x24F83C)
+            switch (ctx->pc)
+            {
+                case 0x24F828u: goto label_24f828;
+                case 0x24F82Cu: goto label_24f82c;
+                case 0x24F830u: goto label_24f830;
+                case 0x24F834u: goto label_24f834;
+                case 0x24F838u: goto label_24f838;
+                case 0x24F83Cu: goto label_24f83c;
+                case 0x24F844u: goto label_24f844;
+                default: break;
+            }
+
+            ctx->pc = 0x24F828u;
+
+        label_24f828:
+            // 0x24f828: 0x27bdfff0  addiu       $sp, $sp, -0x10
+            ctx->pc = 0x24F828u;
+            SET_GPR_S32(ctx, 29, static_cast<int32_t>(ADD32(GPR_U32(ctx, 29), 4294967280u)));
+        label_24f82c:
+            // 0x24f82c: 0xffbf0000  sd          $ra, 0x0($sp)
+            ctx->pc = 0x24F82Cu;
+            WRITE64(ADD32(GPR_U32(ctx, 29), 0u), GPR_U64(ctx, 31));
+        label_24f830:
+            // 0x24f830: 0x8c820018  lw          $v0, 0x18($a0)
+            ctx->pc = 0x24F830u;
+            SET_GPR_S32(ctx, 2, static_cast<int32_t>(READ32(ADD32(GPR_U32(ctx, 4), 24u))));
+        label_24f834:
+            // 0x24f834: 0x84430018  lh          $v1, 0x18($v0)
+            ctx->pc = 0x24F834u;
+            SET_GPR_S32(ctx, 3, static_cast<int16_t>(READ16(ADD32(GPR_U32(ctx, 2), 24u))));
+        label_24f838:
+            // 0x24f838: 0x8c46001c  lw          $a2, 0x1C($v0)
+            ctx->pc = 0x24F838u;
+            SET_GPR_S32(ctx, 6, static_cast<int32_t>(READ32(ADD32(GPR_U32(ctx, 2), 28u))));
+        label_24f83c:
+            // 0x24f83c: 0x00c0f809  jalr        $a2
+            ctx->pc = 0x24F83Cu;
+            {
+                const uint32_t jumpTarget = GPR_U32(ctx, 6);
+                SET_GPR_U32(ctx, 31, 0x24F844u);
+                ctx->pc = 0x24F840u;
+                ctx->in_delay_slot = true;
+                ctx->branch_pc = 0x24F83Cu;
+                // 0x24f840: 0x00832021  addu        $a0, $a0, $v1 (Delay Slot)
+                SET_GPR_S32(ctx, 4, static_cast<int32_t>(ADD32(GPR_U32(ctx, 4), GPR_U32(ctx, 3))));
+                ctx->in_delay_slot = false;
+                ctx->pc = jumpTarget;
+                if (!runtime->dispatchGuestBranch(rdram, ctx, jumpTarget, 0x24F83Cu, 0x24F844u,
+                                                  PS2Runtime::GuestBranchKind::IndirectCall, "JALR"))
+                {
+                    return;
+                }
+            }
+            ctx->pc = 0x24F844u;
+        label_24f844:
+            // 0x24f844: 0xdfbf0000  ld          $ra, 0x0($sp)
+            ctx->pc = 0x24F844u;
+            SET_GPR_U64(ctx, 31, READ64(ADD32(GPR_U32(ctx, 29), 0u)));
+            // 0x24f848: 0x03e00008  jr          $ra
+            ctx->pc = 0x24F848u;
+            {
+                const uint32_t jumpTarget = GPR_U32(ctx, 31);
+                ctx->pc = 0x24F84Cu;
+                ctx->in_delay_slot = true;
+                ctx->branch_pc = 0x24F848u;
+                // 0x24f84c: 0x27bd0010  addiu       $sp, $sp, 0x10 (Delay Slot)
+                SET_GPR_S32(ctx, 29, static_cast<int32_t>(ADD32(GPR_U32(ctx, 29), 16u)));
+                ctx->in_delay_slot = false;
+                ctx->pc = jumpTarget;
+#if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS
+                (void)runtime->dispatchGuestBranch(rdram, ctx, jumpTarget, 0x24F848u, 0u,
+                                                   PS2Runtime::GuestBranchKind::Return, "JR $ra");
+                return;
+#else
+                ctx->pc = jumpTarget;
+                return;
+#endif
+            }
+        }
+
+        void thawSub0043F808Fix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            // Combined 0x43F808..0x43F850 (fixes split delay slot at 0x43F840 for jal at 0x43F83C)
+            switch (ctx->pc)
+            {
+                case 0x43F834u: goto label_43f834;
+                case 0x43F83Cu: goto label_43f83c;
+                case 0x43F844u: goto label_43f844;
+                default: break;
+            }
+
+            ctx->pc = 0x43F808u;
+
+            // 0x43f808: 0x27bdfff0  addiu       $sp, $sp, -0x10
+            ctx->pc = 0x43F808u;
+            SET_GPR_S32(ctx, 29, static_cast<int32_t>(ADD32(GPR_U32(ctx, 29), 4294967280u)));
+            // 0x43f80c: 0xffb00000  sd          $s0, 0x0($sp)
+            ctx->pc = 0x43F80Cu;
+            WRITE64(ADD32(GPR_U32(ctx, 29), 0u), GPR_U64(ctx, 16));
+            // 0x43f810: 0x0080802d  daddu       $s0, $a0, $zero
+            ctx->pc = 0x43F810u;
+            SET_GPR_U64(ctx, 16, static_cast<uint64_t>(GPR_U64(ctx, 4)) + static_cast<uint64_t>(GPR_U64(ctx, 0)));
+            // 0x43f814: 0x16000007  bnez        $s0, . + 4 + (0x7 << 2)
+            ctx->pc = 0x43F814u;
+            {
+                const bool branchTaken = (GPR_U64(ctx, 16) != GPR_U64(ctx, 0));
+                ctx->pc = 0x43F818u;
+                ctx->in_delay_slot = true;
+                ctx->branch_pc = 0x43F814u;
+                // 0x43f818: 0xffbf0008  sd          $ra, 0x8($sp) (Delay Slot)
+                WRITE64(ADD32(GPR_U32(ctx, 29), 8u), GPR_U64(ctx, 31));
+                ctx->in_delay_slot = false;
+                if (branchTaken)
+                {
+                    ctx->pc = 0x43F834u;
+                    goto label_43f834;
+                }
+            }
+            ctx->pc = 0x43F81Cu;
+            // 0x43f81c: 0x3c040053  lui         $a0, 0x53
+            ctx->pc = 0x43F81Cu;
+            SET_GPR_S32(ctx, 4, static_cast<int32_t>(static_cast<uint32_t>(83u) << 16));
+            // 0x43f820: 0x3c060053  lui         $a2, 0x53
+            ctx->pc = 0x43F820u;
+            SET_GPR_S32(ctx, 6, static_cast<int32_t>(static_cast<uint32_t>(83u) << 16));
+            // 0x43f824: 0x248430b0  addiu       $a0, $a0, 0x30B0
+            ctx->pc = 0x43F824u;
+            SET_GPR_S32(ctx, 4, static_cast<int32_t>(ADD32(GPR_U32(ctx, 4), 12464u)));
+            // 0x43f828: 0x24c63108  addiu       $a2, $a2, 0x3108
+            ctx->pc = 0x43F828u;
+            SET_GPR_S32(ctx, 6, static_cast<int32_t>(ADD32(GPR_U32(ctx, 6), 12552u)));
+            // 0x43f82c: 0x0c11d71e  jal         func_475C78
+            ctx->pc = 0x43F82Cu;
+            SET_GPR_U32(ctx, 31, 0x43F834u);
+            ctx->pc = 0x43F830u;
+            ctx->in_delay_slot = true;
+            ctx->branch_pc = 0x43F82Cu;
+            // 0x43f830: 0x240504cc  addiu       $a1, $zero, 0x4CC (Delay Slot)
+            SET_GPR_S32(ctx, 5, static_cast<int32_t>(ADD32(GPR_U32(ctx, 0), 1228u)));
+            ctx->in_delay_slot = false;
+            ctx->pc = 0x475C78u;
+            if (!runtime->dispatchGuestBranch(rdram, ctx, 0x475C78u, 0x43F82Cu, 0x43F834u,
+                                              PS2Runtime::GuestBranchKind::DirectCall, "JAL"))
+            {
+                return;
+            }
+            ctx->pc = 0x43F834u;
+        label_43f834:
+            // 0x43f834: 0x0c047786  jal         func_11DE18
+            ctx->pc = 0x43F834u;
+            SET_GPR_U32(ctx, 31, 0x43F83Cu);
+            ctx->pc = 0x43F838u;
+            ctx->in_delay_slot = true;
+            ctx->branch_pc = 0x43F834u;
+            // 0x43f838: 0x8e040000  lw          $a0, 0x0($s0) (Delay Slot)
+            SET_GPR_S32(ctx, 4, static_cast<int32_t>(READ32(ADD32(GPR_U32(ctx, 16), 0u))));
+            ctx->in_delay_slot = false;
+            ctx->pc = 0x11DE18u;
+            if (!runtime->dispatchGuestBranch(rdram, ctx, 0x11DE18u, 0x43F834u, 0x43F83Cu,
+                                              PS2Runtime::GuestBranchKind::DirectCall, "JAL"))
+            {
+                return;
+            }
+            ctx->pc = 0x43F83Cu;
+        label_43f83c:
+            // 0x43f83c: 0x0c047786  jal         func_11DE18
+            ctx->pc = 0x43F83Cu;
+            SET_GPR_U32(ctx, 31, 0x43F844u);
+            ctx->pc = 0x43F840u;
+            ctx->in_delay_slot = true;
+            ctx->branch_pc = 0x43F83Cu;
+            // 0x43f840: 0x8e040004  lw          $a0, 0x4($s0) (Delay Slot)
+            SET_GPR_S32(ctx, 4, static_cast<int32_t>(READ32(ADD32(GPR_U32(ctx, 16), 4u))));
+            ctx->in_delay_slot = false;
+            ctx->pc = 0x11DE18u;
+            if (!runtime->dispatchGuestBranch(rdram, ctx, 0x11DE18u, 0x43F83Cu, 0x43F844u,
+                                              PS2Runtime::GuestBranchKind::DirectCall, "JAL"))
+            {
+                return;
+            }
+            ctx->pc = 0x43F844u;
+        label_43f844:
+            // 0x43f844: 0xdfb00000  ld          $s0, 0x0($sp)
+            ctx->pc = 0x43F844u;
+            SET_GPR_U64(ctx, 16, READ64(ADD32(GPR_U32(ctx, 29), 0u)));
+            // 0x43f848: 0xdfbf0008  ld          $ra, 0x8($sp)
+            ctx->pc = 0x43F848u;
+            SET_GPR_U64(ctx, 31, READ64(ADD32(GPR_U32(ctx, 29), 8u)));
+            // 0x43f84c: 0x03e00008  jr          $ra
+            ctx->pc = 0x43F84Cu;
+            {
+                const uint32_t jumpTarget = GPR_U32(ctx, 31);
+                ctx->pc = 0x43F850u;
+                ctx->in_delay_slot = true;
+                ctx->branch_pc = 0x43F84Cu;
+                // 0x43f850: 0x27bd0010  addiu       $sp, $sp, 0x10 (Delay Slot)
+                SET_GPR_S32(ctx, 29, static_cast<int32_t>(ADD32(GPR_U32(ctx, 29), 16u)));
+                ctx->in_delay_slot = false;
+                ctx->pc = jumpTarget;
+#if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS
+                (void)runtime->dispatchGuestBranch(rdram, ctx, jumpTarget, 0x43F84Cu, 0u,
+                                                   PS2Runtime::GuestBranchKind::Return, "JR $ra");
+                return;
+#else
+                ctx->pc = jumpTarget;
+                return;
+#endif
+            }
+        }
+
         void applyThawOverrides(PS2Runtime &runtime)
         {
             // Unstubbed libcdvd functions in SLUS_212.08
@@ -538,6 +785,15 @@ namespace ps2_game_overrides
 
             // DMA completion auto-resolve for Neversoft frame sync
             runtime.replaceFunction(0x001C40B8u, &thawGetDmaBusyStatus);
+
+            // Split-delay-slot recompiler bug fixes (exhaustive SLUS_212.08 audit)
+            s_origSub00201D88 = runtime.lookupFunction(0x00201D88u);
+            if (s_origSub00201D88 != nullptr)
+            {
+                runtime.replaceFunction(0x00201D88u, &thawSub00201D88Fix);
+            }
+            runtime.replaceFunction(0x0024F828u, &thawSub0024F828Fix);
+            runtime.replaceFunction(0x0043F808u, &thawSub0043F808Fix);
 
             // Register all 73 merged function entry points
             thaw_merged_overrides::registerAll(runtime);
