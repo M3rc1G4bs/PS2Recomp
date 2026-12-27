@@ -1885,10 +1885,11 @@ void EeScheduler::processDueDeadlines()
                 const bool wasHostOnly = scheduled.deadlineCycle > m_eeCycle &&
                                          scheduled.hostDeadline <= hostNow;
                 const auto hostBase = wasHostOnly ? hostNow : scheduled.hostDeadline;
-                scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
+                const uint64_t cycleBase = wasHostOnly ? m_eeCycle : std::max(scheduled.deadlineCycle, m_eeCycle);
+                scheduleEvent(cycleBase + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
+                scheduleEvent(cycleBase + kVBlankPeriodCycles,
                               hostBase + kVBlankPeriod,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }

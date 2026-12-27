@@ -5,6 +5,9 @@
 #include "game_overrides.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__) && !defined(PLATFORM_VITA) && !defined(PLATFORM_ANDROID)
+#include "runtime/gs/gs_gl_backend.h"
+#endif
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
@@ -395,6 +398,21 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     ++s_presentationFrameCount;
     rt->gs().latchHostPresentationFrame();
     s_hasLatchedInitialFrame = true;
+
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__) && !defined(PLATFORM_VITA) && !defined(PLATFORM_ANDROID)
+    {
+        uint32_t glTexId = 0u, glTexW = 0u, glTexH = 0u, glPresW = 0u, glPresH = 0u, glSrcH = 0u;
+        if (gsGlTryGetPresentedTexture(glTexId, glTexW, glTexH, glPresW, glPresH, glSrcH))
+        {
+            outWidth = glPresW;
+            outHeight = glPresH;
+            s_lastWidth = outWidth;
+            s_lastHeight = outHeight;
+            s_hasUploadedFrame = true;
+            return;
+        }
+    }
+#endif
 
     s_scratch.clear();
     uint32_t width = 0u;
@@ -2569,13 +2587,28 @@ void PS2Runtime::run()
         const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
         const float dstWidth = srcWidth * scale;
         const float dstHeight = srcHeight * scale;
-        const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
+        Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         const Rectangle dstRect{
             (screenWidth - dstWidth) * 0.5f,
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        Texture2D drawTex = frameTex;
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__) && !defined(PLATFORM_VITA) && !defined(PLATFORM_ANDROID)
+        {
+            uint32_t glTexId = 0u, glTexW = 0u, glTexH = 0u, glPresW = 0u, glPresH = 0u, glSrcH = 0u;
+            if (gsGlTryGetPresentedTexture(glTexId, glTexW, glTexH, glPresW, glPresH, glSrcH))
+            {
+                drawTex.id = glTexId;
+                drawTex.width = static_cast<int>(glTexW);
+                drawTex.height = static_cast<int>(glTexH);
+                drawTex.mipmaps = 1;
+                drawTex.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+                srcRect.height = static_cast<float>(std::max<uint32_t>(1u, glSrcH));
+            }
+        }
+#endif
+        DrawTexturePro(drawTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);

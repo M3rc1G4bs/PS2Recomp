@@ -414,6 +414,12 @@ add_library(ps2_runtime STATIC
     src/lib/games_database.cpp
 )
 
+if(NOT PS2X_IS_SWITCH AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+    target_sources(ps2_runtime PRIVATE
+        src/lib/gs/gs_gl_backend.cpp
+    )
+endif()
+
 if(PS2X_ENABLE_RUNTIME_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC
         PS2_RUNTIME_LOGS=1

@@ -1,5 +1,8 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__) && !defined(PLATFORM_VITA) && !defined(PLATFORM_ANDROID)
+#include "runtime/gs/gs_gl_backend.h"
+#endif
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
@@ -7,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <sstream>
@@ -106,11 +110,33 @@ namespace
     std::atomic<uint32_t> s_debugTexaWriteCount{0};
     std::atomic<uint32_t> s_debugCvFontUploadCount{0};
     std::atomic<uint32_t> s_debugLocalCopyCount{0};
+
+    bool isGlBackendSelected()
+    {
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__) && !defined(PLATFORM_VITA) && !defined(PLATFORM_ANDROID)
+        static const bool s_useGl = []() {
+            const char *env = std::getenv("PS2X_GS_BACKEND");
+            return env && (std::strcmp(env, "gl") == 0 || std::strcmp(env, "GL") == 0);
+        }();
+        return s_useGl;
+#else
+        return false;
+#endif
+    }
+
+    std::unique_ptr<GSRasterBackend> createDefaultGsBackend()
+    {
+#if !defined(PLATFORM_SWITCH) && !defined(__SWITCH__) && !defined(PLATFORM_VITA) && !defined(PLATFORM_ANDROID)
+        if (isGlBackendSelected())
+            return std::make_unique<GSGlBackend>();
+#endif
+        return std::make_unique<GSCpuBackend>();
+    }
 }
 
 
 GS::GS()
-    : m_backend(std::make_unique<GSCpuBackend>())
+    : m_backend(createDefaultGsBackend())
 {
     reset();
 }
@@ -121,7 +147,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
     if (!m_backend)
-        m_backend = std::make_unique<GSCpuBackend>();
+        m_backend = createDefaultGsBackend();
     m_backend->Initialize(vram, vramSize);
     reset();
 }
@@ -551,36 +577,80 @@ void GS::latchHostPresentationFrame()
     static uint64_t s_lastLatchedDisplay1 = 0u;
     static uint64_t s_lastLatchedDisplay2 = 0u;
     static auto s_lastLatchTime = std::chrono::steady_clock::time_point{};
+    static GSPresentationRequest s_lastGlRequest{};
+    static bool s_hasLastGlRequest = false;
+    const bool useGl = isGlBackendSelected();
     const auto latchNow = std::chrono::steady_clock::now();
     {
-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-        if (!m_backend || !m_privRegs)
+        std::unique_lock<std::recursive_mutex> lock(m_stateMutex, std::defer_lock);
+        bool lockedState = false;
+        if (useGl)
         {
-            std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
-            m_hostPresentationFrame.clear();
-            m_hasHostPresentationFrame = false;
-            m_hostPresentationWidth = m_hostPresentationHeight = 0u;
-            return;
+            // Non-blocking try_lock breaks AB-BA deadlock when GameThread holds m_stateMutex
+            // while waiting on GSGlBackend's bounded command queue for Present() to drain!
+            lockedState = lock.try_lock();
         }
-        request = buildPresentationRequestUnlocked();
-        curGifGen = g_gsGifGen.load(std::memory_order_acquire);
-        curDispGen = g_gsDisplayRegGen.load(std::memory_order_acquire);
-        if (m_hasHostPresentationFrame)
+        else
         {
-            const bool dispChanged =
-                (curDispGen != s_lastLatchedDispGen) ||
-                (request.dispfb1 != s_lastLatchedDispfb1) ||
-                (request.dispfb2 != s_lastLatchedDispfb2) ||
-                (request.display1 != s_lastLatchedDisplay1) ||
-                (request.display2 != s_lastLatchedDisplay2);
-            if (!dispChanged)
+            lock.lock();
+            lockedState = true;
+        }
+        if (lockedState)
+        {
+            if (!m_backend || !m_privRegs)
             {
-                const auto sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(latchNow - s_lastLatchTime).count();
-                if (curGifGen == s_lastLatchedGifGen || sinceMs < 100)
+                std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+                m_hostPresentationFrame.clear();
+                m_hasHostPresentationFrame = false;
+                m_hostPresentationWidth = m_hostPresentationHeight = 0u;
+                return;
+            }
+            request = buildPresentationRequestUnlocked();
+            if (useGl)
+            {
+                s_lastGlRequest = request;
+                s_hasLastGlRequest = true;
+            }
+            curGifGen = g_gsGifGen.load(std::memory_order_acquire);
+            curDispGen = g_gsDisplayRegGen.load(std::memory_order_acquire);
+            if (m_hasHostPresentationFrame)
+            {
+                const bool dispChanged =
+                    (curDispGen != s_lastLatchedDispGen) ||
+                    (request.dispfb1 != s_lastLatchedDispfb1) ||
+                    (request.dispfb2 != s_lastLatchedDispfb2) ||
+                    (request.display1 != s_lastLatchedDisplay1) ||
+                    (request.display2 != s_lastLatchedDisplay2);
+                if (!dispChanged)
                 {
-                    skipLatch = true;
+                    const auto sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(latchNow - s_lastLatchTime).count();
+                    if (curGifGen == s_lastLatchedGifGen || (!useGl && sinceMs < 100))
+                    {
+                        skipLatch = true;
+                    }
                 }
             }
+        }
+        else
+        {
+            // m_stateMutex is held by GameThread -> reuse last display request and drain GL queue immediately!
+            if (s_hasLastGlRequest)
+            {
+                request = s_lastGlRequest;
+            }
+            else if (m_privRegs)
+            {
+                request.pmode = m_privRegs->pmode;
+                request.smode2 = m_privRegs->smode2;
+                request.dispfb1 = m_privRegs->dispfb1;
+                request.display1 = m_privRegs->display1;
+                request.dispfb2 = m_privRegs->dispfb2;
+                request.display2 = m_privRegs->display2;
+                request.bgcolor = m_privRegs->bgcolor;
+                request.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
+            }
+            curGifGen = g_gsGifGen.load(std::memory_order_acquire);
+            curDispGen = g_gsDisplayRegGen.load(std::memory_order_acquire);
         }
     }
     if (skipLatch)
@@ -633,10 +703,18 @@ void GS::latchHostPresentationFrame()
         }
     }
 
-    if (hasFrame)
+    if (hasFrame && g_gsDebugHistoryWanted.load(std::memory_order_relaxed))
     {
-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-        recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
+        std::unique_lock<std::recursive_mutex> lock(m_stateMutex, std::defer_lock);
+        if (!useGl)
+        {
+            lock.lock();
+            recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
+        }
+        else if (lock.try_lock())
+        {
+            recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
+        }
     }
 }
 
