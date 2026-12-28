@@ -532,6 +532,31 @@ namespace ps2_game_overrides
         }
 
         PS2Runtime::RecompiledFunction s_origSub00201D88 = nullptr;
+        PS2Runtime::RecompiledFunction s_origSub001230A0 = nullptr;
+
+        void thawSub001230A0Fix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            // sub_001230A0 spins waiting for INTC 2 VBlankStart ISR (0x122CB8) to advance
+            // *(u64*)0x4986D0 past *(u64*)0x53B800, optionally calling idle callback *(u32*)0x498888.
+            // When no idle callback is installed and the tick hasn't advanced yet, yield cleanly
+            // via eeWaitVSyncTicks(1, 0x001230A0u) instead of busy-waiting 4.9M EE cycles.
+            static const bool s_vsyncWaitEnabled = []()
+            {
+                const char *e = std::getenv("PS2X_VSYNC_WAIT");
+                if (!e || e[0] == '\0')
+                    return true;
+                return !(e[0] == '0' && e[1] == '\0');
+            }();
+
+            if (s_vsyncWaitEnabled && runtime != nullptr &&
+                READ32(0x00498888u) == 0u &&
+                READ64(0x0053B800u) == READ64(0x004986D0u))
+            {
+                runtime->eeWaitVSyncTicks(1u, 0x001230A0u);
+            }
+
+            s_origSub001230A0(rdram, ctx, runtime);
+        }
 
         void thawSub00201D88Fix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
@@ -791,6 +816,11 @@ namespace ps2_game_overrides
             if (s_origSub00201D88 != nullptr)
             {
                 runtime.replaceFunction(0x00201D88u, &thawSub00201D88Fix);
+            }
+            s_origSub001230A0 = runtime.lookupFunction(0x001230A0u);
+            if (s_origSub001230A0 != nullptr)
+            {
+                runtime.replaceFunction(0x001230A0u, &thawSub001230A0Fix);
             }
             runtime.replaceFunction(0x0024F828u, &thawSub0024F828Fix);
             runtime.replaceFunction(0x0043F808u, &thawSub0043F808Fix);

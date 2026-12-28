@@ -793,12 +793,14 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     const auto gtLock = s_gifProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     struct GifProfGuard {
+        GSRasterBackend *backend;
         bool enabled;
         std::chrono::steady_clock::time_point t0, tLock;
         uint32_t bytes;
         uint64_t &ns, &calls, &totalBytes, &waitNs;
         std::chrono::steady_clock::time_point &last;
         ~GifProfGuard() {
+            if (backend) backend->Flush();
             if (!enabled) return;
             const auto t1 = std::chrono::steady_clock::now();
             waitNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(tLock - t0).count());
@@ -811,7 +813,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                 ns = 0; waitNs = 0; calls = 0; totalBytes = 0; last = t1;
             }
         }
-    } gifProfGuard{s_gifProf, gt0, gtLock, sizeBytes, s_gifNs, s_gifCalls, s_gifBytes, s_gifWaitNs, s_gifLast};
+    } gifProfGuard{m_backend.get(), s_gifProf, gt0, gtLock, sizeBytes, s_gifNs, s_gifCalls, s_gifBytes, s_gifWaitNs, s_gifLast};
     if (!data || sizeBytes < 16 || !m_backend)
         return;
     g_gsGifGen.fetch_add(1u, std::memory_order_release);

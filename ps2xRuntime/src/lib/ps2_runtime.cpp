@@ -1530,7 +1530,9 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         return;
     }
 
-    m_vu0.reset();
+    // Phase B2.3: copyVu0ContextToState() overwrites all VU0 registers/state and
+    // m_vu0.execute() calls resetScheduler(); omitting redundant m_vu0.reset()
+    // preserves VU0's monotonic cycle epoch (avoids zeroing ~3 KB on 50k calls/s).
     static int s_vu0Log = 0;
     if (s_vu0Log < 10)
     {

@@ -2,6 +2,56 @@
 #define PS2_VU1_DETAIL_H
 
 #include <cstdint>
+#include <cstdlib>
+
+// Phase B2.1 runtime switches (kill-switch PS2X_VU1_FAST=0, profiler PS2X_VU1_DUMP=1)
+inline bool vu1FastEngineEnabled()
+{
+    static const bool s_enabled = []()
+    {
+        const char *e = std::getenv("PS2X_VU1_FAST");
+        if (!e || e[0] == '\0')
+            return true;
+        return !(e[0] == '0' && e[1] == '\0');
+    }();
+    return s_enabled;
+}
+
+inline bool vu1DumpEnabled()
+{
+    static const bool s_enabled = []()
+    {
+        const char *e = std::getenv("PS2X_VU1_DUMP");
+        return e != nullptr && e[0] == '1';
+    }();
+    return s_enabled;
+}
+
+inline bool vu1AotEnabled()
+{
+    static const bool s_enabled = []()
+    {
+        const char *e = std::getenv("PS2X_VU1_AOT");
+        if (!e || e[0] == '\0')
+            return true;
+        return !(e[0] == '0' && e[1] == '\0');
+    }();
+    return s_enabled;
+}
+
+inline bool vu1AotVerifyEnabled()
+{
+    static const bool s_enabled = []()
+    {
+        const char *e = std::getenv("PS2X_VU1_AOT_VERIFY");
+        return e != nullptr && e[0] == '1';
+    }();
+    return s_enabled;
+}
+
+// Per-thread dead-flag elision hint set by VU1Interpreter::run() for the active pair.
+// Always false when PS2X_VU1_FAST=0 or on VU0 or whenever MAC/STATUS flags are live.
+inline thread_local bool t_vu1SkipFmacFlags = false;
 
 // Instruction field extraction helpers
 static inline uint8_t DEST(uint32_t i) { return (uint8_t)((i >> 21) & 0xF); }

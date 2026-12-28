@@ -1481,10 +1481,61 @@ void main()
             dstRgb = invCFactor;
         }
     }
+    struct GlShadowState
+    {
+        bool activeTex0 = false;
+        bool cullDisabled = false;
+        bool programBound = false;
+        bool vaoBound = false;
+        bool vboBound = false;
+        bool texUnitSet = false;
+        GLuint boundDrawFbo = 0xFFFFFFFFu;
+        GLuint boundTex0 = 0xFFFFFFFFu;
+        GLsizei vpW = -1, vpH = -1;
+        int scissorEnabled = -1; // -1 unknown, 0 off, 1 on
+        int scX = -1, scY = -1, scW = -1, scH = -1;
+        int blendEnabled = -1;
+        GLenum blendEqRgb = 0u, blendSrcRgb = 0u, blendDstRgb = 0u;
+        float blendFixAlpha = -1.0f;
+        int depthEnabled = -1;
+        GLenum depthFunc = 0u;
+        int depthMask = -1;
+        int colorMaskValid = 0;
+        GLboolean cR = GL_TRUE, cG = GL_TRUE, cB = GL_TRUE, cA = GL_TRUE;
+
+        // Uniform shadow cache
+        bool uniformsValid = false;
+        float uFboW = -1.0f, uFboH = -1.0f;
+        int uTme = -1, uFst = -1, uTfx = -1, uTcc = -1, uLinear = -1;
+        float uTexW = -1.0f, uTexH = -1.0f, uTexAllocW = -1.0f, uTexAllocH = -1.0f;
+        int uWms = -1, uWmt = -1;
+        int uMinU = -1, uMaxU = -1, uMinV = -1, uMaxV = -1;
+        int uAte = -1, uAtst = -1;
+        float uAref = -1.0f;
+        int uFge = -1;
+        float uFogR = -1.0f, uFogG = -1.0f, uFogB = -1.0f;
+        int uFba = -1, uIsCt24 = -1;
+
+        void reset() { *this = GlShadowState{}; }
+    };
+
+    struct ThreadLocalProducerQueue
+    {
+        uint64_t ownerId = 0u;
+        std::vector<GlCmd> cmds;
+        std::vector<uint8_t> uploadBytes;
+    };
+
+    static thread_local ThreadLocalProducerQueue t_glLocalQueue;
+    static std::atomic<uint64_t> g_nextBackendInstanceId{1u};
+    static constexpr size_t kLocalChunkThreshold = 192u;
+    static constexpr size_t kLocalUploadThreshold = 65536u;
+    static constexpr size_t kDefaultVboRingVertices = (8u * 1024u * 1024u) / sizeof(GlVertex);
 } // namespace
 
 struct GSGlBackend::Impl
 {
+    uint64_t instanceId = g_nextBackendInstanceId.fetch_add(1u, std::memory_order_relaxed);
     // Shared producer-consumer queue (GameThread -> Main UI Thread)
     mutable std::mutex queueMutex;
     std::condition_variable queueSpaceCv;
@@ -1522,7 +1573,10 @@ struct GSGlBackend::Impl
     uint32_t selfScratchFbw = 0u;
     bool selfScratchIs16Bit = false;
     IntRect selfDirtyRect{};
-    size_t vboCapacityBytes = 0u;
+    size_t vboCapacityVertices = 0u;
+    size_t vboRingVertexCursor = 0u;
+    GlShadowState glShadow{};
+    std::unordered_map<GLuint, uint32_t> texSamplerCache;
 
     // Zero-copy presentation state (main-thread-owned, read by UploadFrame right after Present())
     bool dumpFrames = false;
@@ -1613,6 +1667,57 @@ struct GSGlBackend::Impl
         destroyGlResources();
     }
 
+    void flushLocalProducerQueue(bool notifyWaiters = false)
+    {
+        if (t_glLocalQueue.ownerId != instanceId)
+        {
+            t_glLocalQueue.cmds.clear();
+            t_glLocalQueue.uploadBytes.clear();
+            t_glLocalQueue.ownerId = instanceId;
+            return;
+        }
+        if (t_glLocalQueue.cmds.empty())
+            return;
+
+        std::unique_lock<std::mutex> lock(queueMutex);
+        waitForQueueSpace(lock);
+        const uint32_t baseOff = static_cast<uint32_t>(pendingUploadBytes.size());
+        if (!t_glLocalQueue.uploadBytes.empty())
+        {
+            pendingUploadBytes.insert(pendingUploadBytes.end(),
+                                      t_glLocalQueue.uploadBytes.begin(),
+                                      t_glLocalQueue.uploadBytes.end());
+        }
+        pendingCmds.reserve(pendingCmds.size() + t_glLocalQueue.cmds.size());
+        for (GlCmd &c : t_glLocalQueue.cmds)
+        {
+            if (c.type == GlCmdType::UploadImage)
+                c.uploadOffset += baseOff;
+            pendingCmds.push_back(std::move(c));
+        }
+        t_glLocalQueue.cmds.clear();
+        t_glLocalQueue.uploadBytes.clear();
+        if (notifyWaiters)
+            queueSpaceCv.notify_all();
+    }
+
+    void enqueueLocalCmd(GlCmd &&cmd, bool forceFlush = false)
+    {
+        if (t_glLocalQueue.ownerId != instanceId)
+        {
+            t_glLocalQueue.cmds.clear();
+            t_glLocalQueue.uploadBytes.clear();
+            t_glLocalQueue.ownerId = instanceId;
+        }
+        t_glLocalQueue.cmds.push_back(std::move(cmd));
+        if (forceFlush ||
+            t_glLocalQueue.cmds.size() >= kLocalChunkThreshold ||
+            t_glLocalQueue.uploadBytes.size() >= kLocalUploadThreshold)
+        {
+            flushLocalProducerQueue();
+        }
+    }
+
     void waitForQueueSpace(std::unique_lock<std::mutex> &lock)
     {
         // Only pace GameThread once Present() has run at least once (avoids stalling early boot before InitWindow)
@@ -1663,7 +1768,11 @@ struct GSGlBackend::Impl
         if (program) glDeleteProgram(program);
         selfScratchTex = whiteTex = vbo = vao = program = 0u;
         selfScratchW = selfScratchH = 0u;
+        vboCapacityVertices = 0u;
+        vboRingVertexCursor = 0u;
         presentedTexId = 0u;
+        glShadow.reset();
+        texSamplerCache.clear();
         invalidateSelfScratch();
         glReady = false;
     }
@@ -1708,8 +1817,9 @@ struct GSGlBackend::Impl
         glGenBuffers(1, &vbo);
         glBindVertexArray(vao);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        vboCapacityBytes = 65536u * sizeof(GlVertex);
-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vboCapacityBytes), nullptr, GL_STREAM_DRAW);
+        vboCapacityVertices = kDefaultVboRingVertices;
+        vboRingVertexCursor = 0u;
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vboCapacityVertices * sizeof(GlVertex)), nullptr, GL_STREAM_DRAW);
 
         const GLsizei stride = static_cast<GLsizei>(sizeof(GlVertex));
         glEnableVertexAttribArray(0);
@@ -1776,6 +1886,12 @@ struct GSGlBackend::Impl
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT);
+        glShadow.boundDrawFbo = entry.fbo;
+        glShadow.boundTex0 = entry.colorTex;
+        glShadow.scissorEnabled = 0;
+        glShadow.colorMaskValid = 1;
+        glShadow.cR = glShadow.cG = glShadow.cB = glShadow.cA = GL_TRUE;
+        texSamplerCache[entry.colorTex] = 0x101u; // NEAREST + CLAMP_TO_EDGE + CLAMP_TO_EDGE
 
         auto [insIt, _] = fbos.emplace(key, entry);
         return insIt->second;
@@ -1803,6 +1919,9 @@ struct GSGlBackend::Impl
         glDepthMask(GL_TRUE);
         glClearDepth(0.0);
         glClear(GL_DEPTH_BUFFER_BIT);
+        glShadow.boundDrawFbo = attachFbo;
+        glShadow.scissorEnabled = 0;
+        glShadow.depthMask = 1;
 
         depthRbos.emplace(key, rbo);
         return rbo;
@@ -1810,11 +1929,20 @@ struct GSGlBackend::Impl
 
     void bindFboWithDepth(FboEntry &fbo, uint32_t zbp, uint32_t fbw)
     {
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo.fbo);
+        if (glShadow.boundDrawFbo != fbo.fbo)
+        {
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo.fbo);
+            glShadow.boundDrawFbo = fbo.fbo;
+        }
         const uint32_t effFbw = std::max<uint32_t>(fbw, 1u);
         if (fbo.attachedZbp != zbp || fbo.attachedZbw != effFbw)
         {
             const GLuint rbo = getOrCreateDepthRbo(zbp, effFbw, fbo.fbo);
+            if (glShadow.boundDrawFbo != fbo.fbo)
+            {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo.fbo);
+                glShadow.boundDrawFbo = fbo.fbo;
+            }
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
             fbo.attachedZbp = zbp;
             fbo.attachedZbw = effFbw;
@@ -1908,7 +2036,12 @@ struct GSGlBackend::Impl
         if (oldest != texCache.end())
         {
             if (oldest->second.tex)
+            {
+                texSamplerCache.erase(oldest->second.tex);
+                if (glShadow.boundTex0 == oldest->second.tex)
+                    glShadow.boundTex0 = 0xFFFFFFFFu;
                 glDeleteTextures(1, &oldest->second.tex);
+            }
             texCache.erase(oldest);
         }
     }
@@ -1917,7 +2050,13 @@ struct GSGlBackend::Impl
     {
         if (!selfScratchTex)
             glGenTextures(1, &selfScratchTex);
+        if (!glShadow.activeTex0)
+        {
+            glActiveTexture(GL_TEXTURE0);
+            glShadow.activeTex0 = true;
+        }
         glBindTexture(GL_TEXTURE_2D, selfScratchTex);
+        glShadow.boundTex0 = selfScratchTex;
 
         const bool needRealloc = (selfScratchW != srcFbo.width || selfScratchH != srcFbo.height);
         const bool sameFbo = selfScratchValid &&
@@ -1930,6 +2069,7 @@ struct GSGlBackend::Impl
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            texSamplerCache[selfScratchTex] = 0x101u; // NEAREST + CLAMP_S + CLAMP_T
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
                          static_cast<GLsizei>(srcFbo.width), static_cast<GLsizei>(srcFbo.height),
                          0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -2159,7 +2299,13 @@ struct GSGlBackend::Impl
                     profTexDecodeNs += static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(decodeEnd - decodeStart).count());
                 }
+                if (!glShadow.activeTex0)
+                {
+                    glActiveTexture(GL_TEXTURE0);
+                    glShadow.activeTex0 = true;
+                }
                 glBindTexture(GL_TEXTURE_2D, glTex);
+                glShadow.boundTex0 = glTex;
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
                 glTexSubImage2D(GL_TEXTURE_2D, 0,
                                 static_cast<GLint>(ux0), static_cast<GLint>(uy0),
@@ -2186,7 +2332,13 @@ struct GSGlBackend::Impl
         if (it != texCache.end() && it->second.tex != 0u && it->second.w == w && it->second.h == h)
         {
             glTex = it->second.tex;
+            if (!glShadow.activeTex0)
+            {
+                glActiveTexture(GL_TEXTURE0);
+                glShadow.activeTex0 = true;
+            }
             glBindTexture(GL_TEXTURE_2D, glTex);
+            glShadow.boundTex0 = glTex;
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                             static_cast<GLsizei>(w), static_cast<GLsizei>(h),
@@ -2200,18 +2352,30 @@ struct GSGlBackend::Impl
             if (it != texCache.end())
             {
                 if (it->second.tex)
+                {
+                    texSamplerCache.erase(it->second.tex);
+                    if (glShadow.boundTex0 == it->second.tex)
+                        glShadow.boundTex0 = 0xFFFFFFFFu;
                     glDeleteTextures(1, &it->second.tex);
+                }
                 texCache.erase(it);
             }
             evictLruTexIfNeeded();
 
             glGenTextures(1, &glTex);
+            if (!glShadow.activeTex0)
+            {
+                glActiveTexture(GL_TEXTURE0);
+                glShadow.activeTex0 = true;
+            }
             glBindTexture(GL_TEXTURE_2D, glTex);
+            glShadow.boundTex0 = glTex;
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            texSamplerCache[glTex] = 0x100u; // NEAREST + REPEAT + REPEAT
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
                          static_cast<GLsizei>(w), static_cast<GLsizei>(h),
                          0, GL_RGBA, GL_UNSIGNED_BYTE, texDecodeScratch.data());
@@ -2246,7 +2410,14 @@ struct GSGlBackend::Impl
         fbo.dirty = true;
         fbo.lastDrawSeq = ++opSeq;
 
-        glViewport(0, 0, static_cast<GLsizei>(fbo.width), static_cast<GLsizei>(fbo.height));
+        const GLsizei vpW = static_cast<GLsizei>(fbo.width);
+        const GLsizei vpH = static_cast<GLsizei>(fbo.height);
+        if (glShadow.vpW != vpW || glShadow.vpH != vpH)
+        {
+            glViewport(0, 0, vpW, vpH);
+            glShadow.vpW = vpW;
+            glShadow.vpH = vpH;
+        }
 
         const int scX = static_cast<int>(k.scX0);
         const int scY = static_cast<int>(k.scY0);
@@ -2259,8 +2430,16 @@ struct GSGlBackend::Impl
             batchVertices.clear();
             return;
         }
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(scX, scY, scW, scH);
+        if (glShadow.scissorEnabled != 1)
+        {
+            glEnable(GL_SCISSOR_TEST);
+            glShadow.scissorEnabled = 1;
+        }
+        if (glShadow.scX != scX || glShadow.scY != scY || glShadow.scW != scW || glShadow.scH != scH)
+        {
+            glScissor(scX, scY, scW, scH);
+            glShadow.scX = scX; glShadow.scY = scY; glShadow.scW = scW; glShadow.scH = scH;
+        }
 
         // Depth test (reverse-Z: PS2 closer = larger Z)
         const uint32_t ztst = static_cast<uint32_t>((k.test >> 17u) & 3u);
@@ -2286,97 +2465,234 @@ struct GSGlBackend::Impl
         const GLboolean maskA = ((k.fpsm != GS_PSM_CT24) && ((k.fbmsk & 0xFF000000u) != 0xFF000000u)) ? GL_TRUE : GL_FALSE;
         const bool anyColorWrite = (maskR || maskG || maskB || maskA);
 
-        // Alpha blending (respecting PABE: when PABE=1, blend is ONLY active if source alpha bit 7 is set!)
-        // Note: THAW draws 3D opaque geometry with abe=1, alpha=0x0A ((0 - 2)*As + Cs = Cs*1 when a=2,b=2 -> a==b!),
-        // or a=2,b=0,c=0,d=0 (Cs*(1-As)), and PABE! Let's handle a==2,b==2 properly AND handle PABE=1 cleanly!
         if (k.abe)
         {
             GLenum eqRgb = GL_FUNC_ADD, srcRgb = GL_ONE, dstRgb = GL_ZERO;
             float fixAlpha = 1.0f;
             mapPs2AlphaBlend(k.alpha, eqRgb, srcRgb, dstRgb, fixAlpha);
-            glEnable(GL_BLEND);
-            glBlendEquationSeparate(eqRgb, GL_FUNC_ADD);
-            glBlendFuncSeparate(srcRgb, dstRgb, GL_ONE, GL_ZERO);
-            glBlendColor(fixAlpha, fixAlpha, fixAlpha, fixAlpha);
+            if (glShadow.blendEnabled != 1)
+            {
+                glEnable(GL_BLEND);
+                glShadow.blendEnabled = 1;
+            }
+            if (glShadow.blendEqRgb != eqRgb)
+            {
+                glBlendEquationSeparate(eqRgb, GL_FUNC_ADD);
+                glShadow.blendEqRgb = eqRgb;
+            }
+            if (glShadow.blendSrcRgb != srcRgb || glShadow.blendDstRgb != dstRgb)
+            {
+                glBlendFuncSeparate(srcRgb, dstRgb, GL_ONE, GL_ZERO);
+                glShadow.blendSrcRgb = srcRgb;
+                glShadow.blendDstRgb = dstRgb;
+            }
+            if (glShadow.blendFixAlpha != fixAlpha)
+            {
+                glBlendColor(fixAlpha, fixAlpha, fixAlpha, fixAlpha);
+                glShadow.blendFixAlpha = fixAlpha;
+            }
         }
-        else
+        else if (glShadow.blendEnabled != 0)
         {
             glDisable(GL_BLEND);
+            glShadow.blendEnabled = 0;
         }
 
-        glDisable(GL_CULL_FACE);
+        if (!glShadow.cullDisabled)
+        {
+            glDisable(GL_CULL_FACE);
+            glShadow.cullDisabled = true;
+        }
 
-        glUseProgram(program);
-        glUniform2f(locFboSize, static_cast<float>(fbo.width), static_cast<float>(fbo.height));
-        glUniform1i(locTex, 0);
-        glUniform1i(locTme, k.tme ? 1 : 0);
-        glUniform1i(locFst, k.fst ? 1 : 0);
-        glUniform1i(locTfx, static_cast<int>(k.tfx));
-        glUniform1i(locTcc, static_cast<int>(k.tcc));
-        glUniform1i(locLinear, k.linearFilter ? 1 : 0);
-        glUniform2f(locTexSize, static_cast<float>(k.texW), static_cast<float>(k.texH));
-        glUniform2f(locTexAllocSize, static_cast<float>(k.texAllocW), static_cast<float>(k.texAllocH));
+        if (!glShadow.programBound)
+        {
+            glUseProgram(program);
+            glShadow.programBound = true;
+        }
+        if (!glShadow.texUnitSet)
+        {
+            glUniform1i(locTex, 0);
+            glShadow.texUnitSet = true;
+        }
 
+        const float fboWf = static_cast<float>(fbo.width);
+        const float fboHf = static_cast<float>(fbo.height);
+        const int tmeI = k.tme ? 1 : 0;
+        const int fstI = k.fst ? 1 : 0;
+        const int tfxI = static_cast<int>(k.tfx);
+        const int tccI = static_cast<int>(k.tcc);
+        const int linI = k.linearFilter ? 1 : 0;
+        const float texWf = static_cast<float>(k.texW);
+        const float texHf = static_cast<float>(k.texH);
+        const float texAllocWf = static_cast<float>(k.texAllocW);
+        const float texAllocHf = static_cast<float>(k.texAllocH);
         const int wms = static_cast<int>(k.clamp & 3u);
         const int wmt = static_cast<int>((k.clamp >> 2u) & 3u);
         const int minU = static_cast<int>((k.clamp >> 4u) & 0x3FFu);
         const int maxU = static_cast<int>((k.clamp >> 14u) & 0x3FFu);
         const int minV = static_cast<int>((k.clamp >> 24u) & 0x3FFu);
         const int maxV = static_cast<int>((k.clamp >> 34u) & 0x3FFu);
-        glUniform2i(locWrapMode, wms, wmt);
-        glUniform4i(locClampRegion, minU, maxU, minV, maxV);
-
         const int ate = static_cast<int>(k.test & 1ull);
         const int atst = static_cast<int>((k.test >> 1u) & 7u);
         const float aref = static_cast<float>((k.test >> 4u) & 0xFFu) / 255.0f;
         const int afail = static_cast<int>((k.test >> 12u) & 3u);
+        const int fgeI = k.fge ? 1 : 0;
+        const float fogRf = k.fogR / 255.0f;
+        const float fogGf = k.fogG / 255.0f;
+        const float fogBf = k.fogB / 255.0f;
+        const int fbaI = k.fba ? 1 : 0;
+        const int isCt24I = (k.fpsm == GS_PSM_CT24) ? 1 : 0;
 
-        glUniform1i(locAtst, atst);
-        glUniform1f(locAref, aref);
-        glUniform1i(locFge, k.fge ? 1 : 0);
-        glUniform3f(locFogColor, k.fogR / 255.0f, k.fogG / 255.0f, k.fogB / 255.0f);
-        glUniform1i(locFba, k.fba ? 1 : 0);
-        glUniform1i(locIsCt24, (k.fpsm == GS_PSM_CT24) ? 1 : 0);
+        if (!glShadow.uniformsValid || glShadow.uFboW != fboWf || glShadow.uFboH != fboHf)
+        {
+            glUniform2f(locFboSize, fboWf, fboHf);
+            glShadow.uFboW = fboWf; glShadow.uFboH = fboHf;
+        }
+        if (!glShadow.uniformsValid || glShadow.uTme != tmeI) { glUniform1i(locTme, tmeI); glShadow.uTme = tmeI; }
+        if (!glShadow.uniformsValid || glShadow.uFst != fstI) { glUniform1i(locFst, fstI); glShadow.uFst = fstI; }
+        if (!glShadow.uniformsValid || glShadow.uTfx != tfxI) { glUniform1i(locTfx, tfxI); glShadow.uTfx = tfxI; }
+        if (!glShadow.uniformsValid || glShadow.uTcc != tccI) { glUniform1i(locTcc, tccI); glShadow.uTcc = tccI; }
+        if (!glShadow.uniformsValid || glShadow.uLinear != linI) { glUniform1i(locLinear, linI); glShadow.uLinear = linI; }
+        if (!glShadow.uniformsValid || glShadow.uTexW != texWf || glShadow.uTexH != texHf)
+        {
+            glUniform2f(locTexSize, texWf, texHf);
+            glShadow.uTexW = texWf; glShadow.uTexH = texHf;
+        }
+        if (!glShadow.uniformsValid || glShadow.uTexAllocW != texAllocWf || glShadow.uTexAllocH != texAllocHf)
+        {
+            glUniform2f(locTexAllocSize, texAllocWf, texAllocHf);
+            glShadow.uTexAllocW = texAllocWf; glShadow.uTexAllocH = texAllocHf;
+        }
+        if (!glShadow.uniformsValid || glShadow.uWms != wms || glShadow.uWmt != wmt)
+        {
+            glUniform2i(locWrapMode, wms, wmt);
+            glShadow.uWms = wms; glShadow.uWmt = wmt;
+        }
+        if (!glShadow.uniformsValid || glShadow.uMinU != minU || glShadow.uMaxU != maxU ||
+            glShadow.uMinV != minV || glShadow.uMaxV != maxV)
+        {
+            glUniform4i(locClampRegion, minU, maxU, minV, maxV);
+            glShadow.uMinU = minU; glShadow.uMaxU = maxU; glShadow.uMinV = minV; glShadow.uMaxV = maxV;
+        }
+        if (!glShadow.uniformsValid || glShadow.uAtst != atst) { glUniform1i(locAtst, atst); glShadow.uAtst = atst; }
+        if (!glShadow.uniformsValid || glShadow.uAref != aref) { glUniform1f(locAref, aref); glShadow.uAref = aref; }
+        if (!glShadow.uniformsValid || glShadow.uFge != fgeI) { glUniform1i(locFge, fgeI); glShadow.uFge = fgeI; }
+        if (!glShadow.uniformsValid || glShadow.uFogR != fogRf || glShadow.uFogG != fogGf || glShadow.uFogB != fogBf)
+        {
+            glUniform3f(locFogColor, fogRf, fogGf, fogBf);
+            glShadow.uFogR = fogRf; glShadow.uFogG = fogGf; glShadow.uFogB = fogBf;
+        }
+        if (!glShadow.uniformsValid || glShadow.uFba != fbaI) { glUniform1i(locFba, fbaI); glShadow.uFba = fbaI; }
+        if (!glShadow.uniformsValid || glShadow.uIsCt24 != isCt24I) { glUniform1i(locIsCt24, isCt24I); glShadow.uIsCt24 = isCt24I; }
+        glShadow.uniformsValid = true;
 
-        glActiveTexture(GL_TEXTURE0);
+        if (!glShadow.activeTex0)
+        {
+            glActiveTexture(GL_TEXTURE0);
+            glShadow.activeTex0 = true;
+        }
         const GLuint bindTex = (k.tme && k.texId != 0u) ? k.texId : whiteTex;
-        glBindTexture(GL_TEXTURE_2D, bindTex);
+        if (glShadow.boundTex0 != bindTex)
+        {
+            glBindTexture(GL_TEXTURE_2D, bindTex);
+            glShadow.boundTex0 = bindTex;
+        }
         if (k.tme && k.texId != 0u)
         {
-            const GLint filt = k.linearFilter ? GL_LINEAR : GL_NEAREST;
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
             const bool fboSizeMismatch = (k.texAllocW != k.texW || k.texAllocH != k.texH);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wms == 1 || fboSizeMismatch) ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wmt == 1 || fboSizeMismatch) ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+            const bool clampS = (wms == 1 || fboSizeMismatch);
+            const bool clampT = (wmt == 1 || fboSizeMismatch);
+            const uint32_t packedParams = 0x100u |
+                                          (k.linearFilter ? 1u : 0u) |
+                                          (clampS ? 2u : 0u) |
+                                          (clampT ? 4u : 0u);
+            auto spIt = texSamplerCache.find(bindTex);
+            if (spIt == texSamplerCache.end() || spIt->second != packedParams)
+            {
+                const GLint filt = k.linearFilter ? GL_LINEAR : GL_NEAREST;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clampS ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, clampT ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                texSamplerCache[bindTex] = packedParams;
+            }
         }
 
-        glBindVertexArray(vao);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        const size_t bytesNeeded = batchVertices.size() * sizeof(GlVertex);
-        if (bytesNeeded > vboCapacityBytes)
-            vboCapacityBytes = std::max(bytesNeeded, vboCapacityBytes * 2u);
-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vboCapacityBytes), nullptr, GL_STREAM_DRAW);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(bytesNeeded), batchVertices.data());
-        const GLsizei vertCount = static_cast<GLsizei>(batchVertices.size());
+        if (!glShadow.vaoBound)
+        {
+            glBindVertexArray(vao);
+            glShadow.vaoBound = true;
+        }
+        if (!glShadow.vboBound)
+        {
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glShadow.vboBound = true;
+        }
+
+        // Persistent 8 MB ring VBO: append via unsynchronized glMapBufferRange (avoids Mesa/radeonsi
+        // glBufferSubData busy-VBO stalls), orphan via glBufferData(..., nullptr, GL_STREAM_DRAW) ONLY on wrap!
+        const size_t vertCountSz = batchVertices.size();
+        const size_t bytesNeeded = vertCountSz * sizeof(GlVertex);
+        if (vertCountSz > vboCapacityVertices)
+        {
+            vboCapacityVertices = std::max(vertCountSz, vboCapacityVertices * 2u);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vboCapacityVertices * sizeof(GlVertex)), nullptr, GL_STREAM_DRAW);
+            vboRingVertexCursor = 0u;
+        }
+        else if (vboRingVertexCursor + vertCountSz > vboCapacityVertices)
+        {
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vboCapacityVertices * sizeof(GlVertex)), nullptr, GL_STREAM_DRAW);
+            vboRingVertexCursor = 0u;
+        }
+        const GLint firstVertex = static_cast<GLint>(vboRingVertexCursor);
+        const GLintptr byteOffset = static_cast<GLintptr>(vboRingVertexCursor * sizeof(GlVertex));
+        void *mapped = glMapBufferRange(GL_ARRAY_BUFFER,
+                                        byteOffset,
+                                        static_cast<GLsizeiptr>(bytesNeeded),
+                                        GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+        if (mapped)
+        {
+            std::memcpy(mapped, batchVertices.data(), bytesNeeded);
+            glUnmapBuffer(GL_ARRAY_BUFFER);
+        }
+        else
+        {
+            glBufferSubData(GL_ARRAY_BUFFER,
+                            byteOffset,
+                            static_cast<GLsizeiptr>(bytesNeeded),
+                            batchVertices.data());
+        }
+        vboRingVertexCursor += vertCountSz;
+        const GLsizei vertCount = static_cast<GLsizei>(vertCountSz);
 
         auto issuePass = [&](bool enableAte, GLboolean cR, GLboolean cG, GLboolean cB, GLboolean cA, bool writeZ) {
             if (!cR && !cG && !cB && !cA && !writeZ)
                 return;
-            glUniform1i(locAte, enableAte ? 1 : 0);
-            glColorMask(cR, cG, cB, cA);
+            const int ateI = enableAte ? 1 : 0;
+            if (glShadow.uAte != ateI)
+            {
+                glUniform1i(locAte, ateI);
+                glShadow.uAte = ateI;
+            }
+            if (!glShadow.colorMaskValid || glShadow.cR != cR || glShadow.cG != cG || glShadow.cB != cB || glShadow.cA != cA)
+            {
+                glColorMask(cR, cG, cB, cA);
+                glShadow.colorMaskValid = 1;
+                glShadow.cR = cR; glShadow.cG = cG; glShadow.cB = cB; glShadow.cA = cA;
+            }
             if (!zte && !writeZ)
             {
-                glDisable(GL_DEPTH_TEST);
-                glDepthMask(GL_FALSE);
+                if (glShadow.depthEnabled != 0) { glDisable(GL_DEPTH_TEST); glShadow.depthEnabled = 0; }
+                if (glShadow.depthMask != 0) { glDepthMask(GL_FALSE); glShadow.depthMask = 0; }
             }
             else
             {
-                glEnable(GL_DEPTH_TEST);
-                glDepthFunc(dfunc);
-                glDepthMask(writeZ ? GL_TRUE : GL_FALSE);
+                if (glShadow.depthEnabled != 1) { glEnable(GL_DEPTH_TEST); glShadow.depthEnabled = 1; }
+                if (glShadow.depthFunc != dfunc) { glDepthFunc(dfunc); glShadow.depthFunc = dfunc; }
+                const int dm = writeZ ? 1 : 0;
+                if (glShadow.depthMask != dm) { glDepthMask(writeZ ? GL_TRUE : GL_FALSE); glShadow.depthMask = dm; }
             }
-            glDrawArrays(k.mode, 0, vertCount);
+            glDrawArrays(k.mode, firstVertex, vertCount);
             ++profDraws;
         };
 
@@ -2811,17 +3127,27 @@ struct GSGlBackend::Impl
         const bool maskA = (ctx.frame.psm != GS_PSM_CT24) && ((ctx.frame.fbmsk & 0xFF000000u) != 0xFF000000u);
 
         glViewport(0, 0, static_cast<GLsizei>(fbo.width), static_cast<GLsizei>(fbo.height));
+        glShadow.vpW = static_cast<GLsizei>(fbo.width);
+        glShadow.vpH = static_cast<GLsizei>(fbo.height);
         glEnable(GL_SCISSOR_TEST);
+        glShadow.scissorEnabled = 1;
         glScissor(x0, y0, w, h);
+        glShadow.scX = x0; glShadow.scY = y0; glShadow.scW = w; glShadow.scH = h;
         glColorMask(maskR ? GL_TRUE : GL_FALSE,
                     maskG ? GL_TRUE : GL_FALSE,
                     maskB ? GL_TRUE : GL_FALSE,
                     maskA ? GL_TRUE : GL_FALSE);
+        glShadow.colorMaskValid = 1;
+        glShadow.cR = maskR ? GL_TRUE : GL_FALSE;
+        glShadow.cG = maskG ? GL_TRUE : GL_FALSE;
+        glShadow.cB = maskB ? GL_TRUE : GL_FALSE;
+        glShadow.cA = maskA ? GL_TRUE : GL_FALSE;
         glClearColor(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
         GLbitfield clearMask = GL_COLOR_BUFFER_BIT;
         if (!ctx.zbuf.zmask)
         {
             glDepthMask(GL_TRUE);
+            glShadow.depthMask = 1;
             glClearDepth(0.0);
             clearMask |= GL_DEPTH_BUFFER_BIT;
         }
@@ -3144,6 +3470,7 @@ struct GSGlBackend::Impl
                     kv.second.dirty = false;
                     kv.second.lastDrawSeq = 0u;
                 }
+                glShadow.reset();
                 presentedTexId = 0u;
                 break;
             }
@@ -3226,6 +3553,11 @@ void GSGlBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 {
     if (vram && vramSize < GSMem::MEMORY_SIZE)
         throw std::invalid_argument("GS GL backend requires at least 4 MiB of VRAM");
+    if (t_glLocalQueue.ownerId == m_impl->instanceId)
+    {
+        t_glLocalQueue.cmds.clear();
+        t_glLocalQueue.uploadBytes.clear();
+    }
     {
         std::lock_guard<std::mutex> lock(m_impl->queueMutex);
         m_impl->externalVram = vram;
@@ -3246,10 +3578,10 @@ void GSGlBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 
 void GSGlBackend::Reset()
 {
-    std::lock_guard<std::mutex> lock(m_impl->queueMutex);
+    m_impl->flushLocalProducerQueue();
     GlCmd cmd{};
     cmd.type = GlCmdType::Reset;
-    m_impl->pendingCmds.push_back(cmd);
+    m_impl->enqueueLocalCmd(std::move(cmd), true);
     m_impl->queueSpaceCv.notify_all();
 }
 
@@ -3257,12 +3589,10 @@ void GSGlBackend::Submit(const GSPrimitiveBatch &batch)
 {
     if (batch.vertexCount == 0u)
         return;
-    std::unique_lock<std::mutex> lock(m_impl->queueMutex);
-    m_impl->waitForQueueSpace(lock);
     GlCmd cmd{};
     cmd.type = GlCmdType::Submit;
     cmd.batch = batch;
-    m_impl->pendingCmds.push_back(cmd);
+    m_impl->enqueueLocalCmd(std::move(cmd));
 }
 
 void GSGlBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
@@ -3271,62 +3601,65 @@ void GSGlBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
         return;
     if (tex0.cld == 0u || tex0.cld == 6u || tex0.cld == 7u)
         return;
-    std::unique_lock<std::mutex> lock(m_impl->queueMutex);
-    m_impl->waitForQueueSpace(lock);
     GlCmd cmd{};
     cmd.type = GlCmdType::LoadClut;
     cmd.tex0 = tex0;
     cmd.texclut = texclut;
-    m_impl->pendingCmds.push_back(cmd);
+    m_impl->enqueueLocalCmd(std::move(cmd));
 }
 
 void GSGlBackend::BeginTransfer(const GSTransferCommand &command)
 {
-    std::unique_lock<std::mutex> lock(m_impl->queueMutex);
-    m_impl->waitForQueueSpace(lock);
     GlCmd cmd{};
     cmd.type = GlCmdType::BeginTransfer;
     cmd.transfer = command;
-    m_impl->pendingCmds.push_back(cmd);
+    m_impl->enqueueLocalCmd(std::move(cmd), command.direction == 1u);
 }
 
 void GSGlBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     if (!data || sizeBytes == 0u)
         return;
-    std::unique_lock<std::mutex> lock(m_impl->queueMutex);
-    m_impl->waitForQueueSpace(lock);
+    if (t_glLocalQueue.ownerId != m_impl->instanceId)
+    {
+        t_glLocalQueue.cmds.clear();
+        t_glLocalQueue.uploadBytes.clear();
+        t_glLocalQueue.ownerId = m_impl->instanceId;
+    }
     GlCmd cmd{};
     cmd.type = GlCmdType::UploadImage;
-    cmd.uploadOffset = static_cast<uint32_t>(m_impl->pendingUploadBytes.size());
+    cmd.uploadOffset = static_cast<uint32_t>(t_glLocalQueue.uploadBytes.size());
     cmd.uploadSize = sizeBytes;
-    m_impl->pendingUploadBytes.insert(m_impl->pendingUploadBytes.end(), data, data + sizeBytes);
-    m_impl->pendingCmds.push_back(cmd);
+    t_glLocalQueue.uploadBytes.insert(t_glLocalQueue.uploadBytes.end(), data, data + sizeBytes);
+    m_impl->enqueueLocalCmd(std::move(cmd));
 }
 
-void GSGlBackend::Flush() {}
+void GSGlBackend::Flush()
+{
+    m_impl->flushLocalProducerQueue();
+}
 
 void GSGlBackend::TextureFlush()
 {
-    std::lock_guard<std::mutex> lock(m_impl->queueMutex);
     GlCmd cmd{};
     cmd.type = GlCmdType::TextureFlush;
-    m_impl->pendingCmds.push_back(cmd);
+    m_impl->enqueueLocalCmd(std::move(cmd));
 }
 
-void GSGlBackend::Sync(GSSyncReason) {}
+void GSGlBackend::Sync(GSSyncReason)
+{
+    m_impl->flushLocalProducerQueue();
+}
 
 bool GSGlBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 {
     if (context.frame.fbw == 0u)
         return false;
-    std::unique_lock<std::mutex> lock(m_impl->queueMutex);
-    m_impl->waitForQueueSpace(lock);
     GlCmd cmd{};
     cmd.type = GlCmdType::ClearFramebuffer;
     cmd.clearCtx = context;
     cmd.clearRgba = rgba;
-    m_impl->pendingCmds.push_back(cmd);
+    m_impl->enqueueLocalCmd(std::move(cmd), true);
     return true;
 }
 
@@ -3352,8 +3685,6 @@ uint32_t GSGlBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_
 
 void GSGlBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
-    std::unique_lock<std::mutex> lock(m_impl->queueMutex);
-    m_impl->waitForQueueSpace(lock);
     GlCmd cmd{};
     cmd.type = GlCmdType::WriteVram;
     cmd.wrPsm = psm;
@@ -3362,7 +3693,7 @@ void GSGlBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x
     cmd.wrX = x;
     cmd.wrY = y;
     cmd.wrVal = value;
-    m_impl->pendingCmds.push_back(cmd);
+    m_impl->enqueueLocalCmd(std::move(cmd));
 }
 
 void GSGlBackend::SnapshotVram(std::vector<uint8_t> &out) const
@@ -3387,6 +3718,7 @@ PresentationFrame GSGlBackend::Present(const GSPresentationRequest &request)
         return result;
 
     saveGlState(saved);
+    m_impl->glShadow.reset();
 
     const auto t0 = m_impl->profEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     m_impl->replayAllPending();
@@ -3454,6 +3786,7 @@ PresentationFrame GSGlBackend::Present(const GSPresentationRequest &request)
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                m_impl->texSamplerCache.erase(targetFbo->colorTex);
                 m_impl->presentedTexId = targetFbo->colorTex;
                 m_impl->presentedTexW = targetFbo->width;
                 m_impl->presentedTexH = targetFbo->height;

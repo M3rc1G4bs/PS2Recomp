@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <span>
@@ -60,6 +61,20 @@ namespace ps2x::iop::detail
             }
             return true;
         }
+
+        bool iopBatchEnabled() noexcept
+        {
+            static const bool s_enabled = []()
+            {
+                const char *e = std::getenv("PS2X_IOP_BATCH");
+                if (!e || e[0] == '\0')
+                    return true;
+                return !(e[0] == '0' && e[1] == '\0');
+            }();
+            return s_enabled;
+        }
+
+        constexpr uint64_t kIopEeBatchThreshold = 32768u; // 4096 IOP cycles (~0.11 ms)
 
     }
 
@@ -827,6 +842,16 @@ namespace ps2x::iop::detail
         IopImportRegistry imports;
         IopLoadcore loadcore;
         std::map<int, Module> modules;
+        void flushEeCycles() noexcept
+        {
+            const uint64_t iopCycles = eeCycleCarry >> 3;
+            if (iopCycles != 0u)
+            {
+                eeCycleCarry &= 7u;
+                runCycles(iopCycles);
+            }
+        }
+
         std::map<int, uint64_t> pendingDmaInterrupts;
         std::multimap<uint64_t, ScheduledGuestCallback> pendingGuestCallbacks;
         std::vector<AlarmEntry> alarms;
@@ -860,30 +885,39 @@ namespace ps2x::iop::detail
 
     ModuleLoadResult IopEmulator::loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
     {
+        m_impl->flushEeCycles();
         return m_impl->loadModule(path, arguments, argumentSize);
     }
 
     ModuleLoadResult IopEmulator::loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
     {
+        m_impl->flushEeCycles();
         return m_impl->loadModuleBuffer(guestAddress, arguments, argumentSize);
     }
 
     bool IopEmulator::stopModule(int32_t moduleId, int32_t *result)
     {
+        m_impl->flushEeCycles();
         return m_impl->stopModule(moduleId, result);
     }
 
     void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
     {
-        const uint64_t total = m_impl->eeCycleCarry + eeCycles;
-        const uint64_t iopCycles = total / 8u;
-        m_impl->eeCycleCarry = total % 8u;
-        if (iopCycles)
-            m_impl->runCycles(iopCycles);
+        m_impl->eeCycleCarry += eeCycles;
+        if (!iopBatchEnabled())
+        {
+            m_impl->flushEeCycles();
+            return;
+        }
+        if (m_impl->eeCycleCarry >= kIopEeBatchThreshold)
+        {
+            m_impl->flushEeCycles();
+        }
     }
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
     {
+        m_impl->flushEeCycles();
         return m_impl->rpc.handleRpc(request, *m_impl);
     }
 
@@ -894,6 +928,7 @@ namespace ps2x::iop::detail
 
     void IopEmulator::onSifTransfer(const SifTransfer &transfer)
     {
+        m_impl->flushEeCycles();
         if (static_cast<uint32_t>(transfer.kind) == 0x53494643u)
         {
             if (m_impl->rpc.handleSifCommand(transfer.destinationAddress, transfer.sourceAddress, transfer.size, *m_impl))
